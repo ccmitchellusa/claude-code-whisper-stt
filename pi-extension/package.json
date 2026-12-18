@@ -1,0 +1,32 @@
+{
+  "name": "pi-whisper-voice-input",
+  "version": "0.1.0",
+  "description": "Whisper STT voice input for the Pi coding agent: speak prompts, push-to-talk, hands-free voice control with wake word and barge-in, and a Voice Input overlay.",
+  "type": "module",
+  "license": "MIT",
+  "author": "ccmitchellusa",
+  "homepage": "https://github.com/ccmitchellusa/claude-code-whisper-stt",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ccmitchellusa/claude-code-whisper-stt.git",
+    "directory": "pi-extension"
+  },
+  "keywords": ["pi-package", "voice", "stt", "whisper", "speech-to-text"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test 'test/*.test.ts'",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-tui": "^1.10.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}

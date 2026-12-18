@@ -175,6 +175,26 @@ shows the hands-free indicator, model, mode, wake word, barge-in mode
 (`ll-stt barge pause|duck|stop|off`), the control words, the mic test and
 the server.
 
+## Pi coding agent extension
+
+`pi-extension/` is a [Pi](https://github.com/earendil-works/pi) package (`pi-whisper-voice-input`):
+
+- **`/listen`**: records from your microphone, transcribes locally, and inserts the text into the editor prompt as a draft for review (or submits directly in `send` mode). `/listen again` finishes recording. `/listen hold` records until stopped (push to talk). `/listen cancel` discards.
+- **Push to talk shortcut**: `Ctrl+Shift+L` starts or finishes recording.
+- **`/listen on` / `/listen off`**: hands-free listening with wake words ("Claude, …"), echo cancellation, barge-in, control words (`hush`, `mute`, `volume down`), and auto-pause.
+- **Always-visible indicator**: status line in footer (`ctx.ui.setStatus`) and indicator widget above the editor (`ctx.ui.setWidget`) whenever the microphone is open or paused.
+- **`/listen-panel`**: keyboard-operable Voice Input overlay for settings, mic test, mode, barge-in, and Whisper models.
+
+Install the package from your checkout:
+
+```bash
+pi install /path/to/claude-code-whisper-stt/pi-extension
+# or try it for one session:
+pi -e /path/to/claude-code-whisper-stt/pi-extension
+```
+
+See [pi-extension/README.md](pi-extension/README.md) for full details.
+
 ## Hands-free (full duplex)
 
 ```bash
@@ -406,6 +426,7 @@ scripts/aec_test.py      echo-cancellation measurement
 helpers/ll-stt-capture.swift  capture with macOS voice processing (echo cancellation)
 models/manifest.json     pinned model revision and hashes
 claude-code-plugin/      the Claude Code plugin (/listen, Voice Input pane)
+pi-extension/            the Pi coding agent extension (/listen, /listen-panel)
 install.sh, config.example.sh
 ```
 
@@ -419,6 +440,7 @@ whisper-server socket) is in `~/.local/share/ll-stt`. The log is
 uv run pytest                          # CLI, server contract, TTS lock, installer
 claude plugin test claude-code-plugin  # the plugin, against a mocked engine
 claude plugin validate claude-code-plugin
+cd pi-extension && npm test            # Pi extension test suite (Node test runner)
 ```
 
 No test uses a real microphone or plays sound. Listening is tested by having
