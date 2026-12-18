@@ -1,0 +1,224 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import type { SttStatus } from '../types'
+
+const PROJECT = '/work/claude-code-whisper-stt'
+const SCRIPT = `${PROJECT}/bin/ll-stt`
+
+const PANE = {
+  plugin: 'whisper-voice-input',
+  component: 'Pane',
+  requestId: 'voice-input',
+  surface: 'terminal',
+  props: {
+    title: 'Voice Input',
+    isFocused: true,
+    bodyColumns: 120,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+const STATUS: SttStatus = {
+  model: 'base.en',
+  model_installed: true,
+  language: 'en',
+  mode: 'draft',
+  listen_until: 'silence',
+  max_seconds: 30,
+  silence_seconds: 1.5,
+  recorder: 'ffmpeg',
+  input_device: 'default',
+  whisper_cli: '/opt/homebrew/bin/whisper-cli',
+  whisper_server: '/opt/homebrew/bin/whisper-server',
+  server: 'up',
+  server_backend: 'whisper-server',
+  endpoint: 'http://127.0.0.1:5112/v1/audio/transcriptions',
+  listening: false,
+  tts_policy: 'stop',
+  tts_lock: { held: false, host: '' },
+  config: '/home/me/.config/ll-stt/config.sh',
+  data_dir: '/home/me/.local/share/ll-stt',
+  models: [
+    { name: 'tiny.en', mb: 78, english_only: true, license: 'MIT', description: 'tiny', installed: true, active: false },
+    { name: 'base.en', mb: 148, english_only: true, license: 'MIT', description: 'base', installed: true, active: true },
+  ],
+}
+
+type Result = { exitCode: number; stdout: string; stderr: string }
+
+// The engine beneath the plugin: nothing runs for real, every process and prompt call is answered here.
+function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text: string; cursor: number } } = {}) {
+  const runs: string[] = []
+  const fills: { text: string; mode?: string }[] = []
+  const submits: string[] = []
+  const opened: { id: string; title?: string }[] = []
+  let panes: { id: string; title: string; isShown: boolean; isFocused: boolean; isPlaced: boolean }[] = []
+  const listen = opts.listen ?? { exitCode: 0, stdout: JSON.stringify({ text: 'run the tests', model: 'base.en' }), stderr: '' }
+  let release: (() => void) | null = null
+  const held = { current: false }
+
+  on('process.run', async (_, e) => {
+    const base = { isStdoutTruncated: false, isStderrTruncated: false }
+    if (e.argv[0] === 'test') return { value: { ...base, exitCode: 1, stdout: '', stderr: '' } }
+    if (e.argv[0] === 'bash' && e.argv[1] === SCRIPT) runs.push(e.argv.slice(2).join(' '))
+    const cmd = e.argv[2]
+    if (cmd === 'status') return { value: { ...base, exitCode: 0, stdout: JSON.stringify(opts.status ?? STATUS), stderr: '' } }
+    if (cmd === 'listen') {
+      // Held open until the test sends `stop`, the way a real recording runs until a pause.
+      if (held.current) await new Promise<void>(resolve => { release = resolve })
+      return { value: { ...base, ...listen } }
+    }
+    if (cmd === 'stop' && release) {
+      release()
+      release = null
+    }
+    return { value: { ...base, exitCode: 0, stdout: `ok ${e.argv.slice(2).join(' ')}\n`, stderr: '' } }
+  })
+  on('process.hookEnv', () => ({ value: {} }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.panes', () => ({ value: panes }))
+  on('ui.open', (_, e) => {
+    opened.push({ id: e.id, title: e.title })
+    panes = [{ id: e.id, title: e.title ?? e.id, isShown: true, isFocused: true, isPlaced: true }]
+    return { value: { isPlaced: true } }
+  })
+  on('prompt.read', () => ({ value: opts.box ?? { text: '', cursor: 0 } }))
+  on('prompt.fill', (_, e) => {
+    fills.push({ text: e.text, mode: e.mode })
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  on('prompt.submit', (_, e) => {
+    submits.push(e.text)
+    return { text: e.text }
+  })
+  return { runs, fills, submits, opened, held }
+}
+
+const OPTIONS = { projectDir: PROJECT }
+
+async function start($: any) {
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+}
+
+test('/listen-panel opens the pane and shows the model', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  mock.clock(on)
+  await start($)
+
+  const out = await $.command.run({ command: 'listen-panel' })
+  expect(out.text).toBe('Voice Input pane opened.')
+  expect(w.opened[w.opened.length - 1]).toEqual({ id: 'voice-input', title: 'Voice Input · draft' })
+
+  const ui = await $.ui.mount(PANE)
+  expect((await ui.find({ type: 'Text', text: /model base\.en/ }))?.text).toContain('server up')
+  await ui.unmount()
+})
+
+test('/listen in draft mode puts the transcript in the prompt box, not sent', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+
+  const out = await $.command.run({ command: 'listen' })
+  expect(out.text).toMatch(/^Listening/)
+  await clock.advance(500)
+
+  expect(w.runs).toContain('listen --json')
+  expect(w.fills).toEqual([{ text: 'run the tests', mode: 'insert' }])
+  expect(w.submits).toEqual([])
+})
+
+test('a draft after typed words gets a separating space', { options: OPTIONS }, async ($, on) => {
+  const w = world(on, { box: { text: 'please', cursor: 6 } })
+  const clock = mock.clock(on)
+  await start($)
+
+  await $.command.run({ command: 'listen' })
+  await clock.advance(500)
+  expect(w.fills).toEqual([{ text: ' run the tests', mode: 'insert' }])
+})
+
+test('/listen in send mode submits the transcript', { options: OPTIONS }, async ($, on) => {
+  const w = world(on, { status: { ...STATUS, mode: 'send' } })
+  const clock = mock.clock(on)
+  await start($)
+
+  await $.command.run({ command: 'listen' })
+  await clock.advance(500)
+
+  expect(w.submits).toEqual(['run the tests'])
+  expect(w.fills).toEqual([])
+})
+
+test('/listen again while listening finishes the recording', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  w.held.current = true
+  const clock = mock.clock(on)
+  await start($)
+
+  await $.command.run({ command: 'listen' })
+  await clock.advance(500)
+  expect(w.fills).toEqual([])
+
+  const out = await $.command.run({ command: 'listen' })
+  expect(out.text).toBe('Finishing the recording…')
+  await clock.advance(500)
+
+  expect(w.runs).toContain('stop')
+  expect(w.fills).toEqual([{ text: 'run the tests', mode: 'insert' }])
+})
+
+test('/listen hold records until stopped', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+
+  await $.command.run({ command: 'listen', args: 'hold' })
+  await clock.advance(500)
+  expect(w.runs).toContain('listen --json --until stop')
+})
+
+test('nothing heard leaves the prompt alone and says so', { options: OPTIONS }, async ($, on) => {
+  const nothing = { exitCode: 3, stdout: JSON.stringify({ error: { code: 'nothing_heard', message: 'nothing heard' } }), stderr: '' }
+  const w = world(on, { listen: nothing })
+  const clock = mock.clock(on)
+  await start($)
+
+  await $.command.run({ command: 'listen' })
+  await clock.advance(500)
+  expect(w.fills).toEqual([])
+
+  const ui = await $.ui.mount(PANE)
+  expect((await ui.find({ type: 'Text', text: 'nothing heard' }))?.props.dimColor).toBe(true)
+  await ui.unmount()
+})
+
+test('the mode buttons write the setting through the CLI', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'mode:send' })
+  await clock.advance(100)
+  expect(w.runs).toContain('mode send')
+  await ui.unmount()
+})
+
+test('a missing projectDir shows the red Set projectDir line', { options: { projectDir: '' } }, async ($, on) => {
+  const w = world(on)
+  mock.clock(on)
+  await start($)
+
+  await $.command.run({ command: 'listen-panel' })
+  const ui = await $.ui.mount(PANE)
+  const line = await ui.find({ type: 'Text', text: /Set projectDir/ })
+  expect(line?.props.color).toBe('red')
+  expect(w.runs).toEqual([])
+  await ui.unmount()
+})

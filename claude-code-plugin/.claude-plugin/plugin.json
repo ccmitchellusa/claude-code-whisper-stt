@@ -1,0 +1,20 @@
+{
+  "name": "whisper-voice-input",
+  "version": "0.1.0",
+  "description": "Speak to Claude Code: /listen records from the microphone, transcribes locally with whisper.cpp, and puts the text in the prompt box for review (or sends it). A Voice Input pane shows status, model, mic test and mode.",
+  "author": {
+    "name": "ccmitchellusa",
+    "url": "https://github.com/ccmitchellusa"
+  },
+  "homepage": "https://github.com/ccmitchellusa/claude-code-whisper-stt",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "projectDir": {
+      "type": "string",
+      "title": "Whisper STT project folder",
+      "description": "Folder of the claude-code-whisper-stt checkout (contains bin/ll-stt); a leading ~ is expanded; empty uses the parent of this plugin folder.",
+      "default": ""
+    }
+  }
+}

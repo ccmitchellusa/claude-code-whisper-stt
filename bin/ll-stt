@@ -1,0 +1,47 @@
+#!/bin/bash
+# ll-stt - local speech to text with whisper.cpp. Audio never leaves this machine.
+#
+# Usage:
+#   ll-stt listen [--until silence|stop] [--max N] [--json]
+#                                   record from the default mic, transcribe, print
+#   ll-stt stop | cancel            finish the current recording now | discard it
+#   ll-stt transcribe <file> [--model M] [--language L] [--json]
+#   ll-stt serve [run|start|stop|restart|status|logs]
+#                                   OpenAI-compatible POST /v1/audio/transcriptions
+#                                   on 127.0.0.1:5112 (LLSTT_PORT)
+#   ll-stt models [list|install|use|rm] [name]
+#   ll-stt status [--json]          settings, models, server, microphone state
+#   ll-stt mic-test [--seconds N]   record a few seconds and report the level
+#   ll-stt mode [draft|send]        Claude Code plugin: review the transcript, or send it
+#   ll-stt tts [stop|wait|ignore]   Piper TTS speech while listening
+#   ll-stt until [silence|stop]     how listening ends by default
+#
+# Settings are LLSTT_* variables in ~/.config/ll-stt/config.sh (LLSTT_CONFIG);
+# see config.example.sh. An exported variable overrides the file.
+
+set -uo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG_FILE="${LLSTT_CONFIG:-$HOME/.config/ll-stt/config.sh}"
+# shellcheck source=/dev/null
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+export LLSTT_CONFIG="$CONFIG_FILE"
+
+# Homebrew is not on the PATH of every caller (a launchd job, a GUI app's hooks).
+for d in /opt/homebrew/bin /usr/local/bin; do
+  case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac
+done
+export PATH
+
+PYTHON="${LLSTT_PYTHON:-}"
+if [ -z "$PYTHON" ]; then
+  for p in /usr/bin/python3 python3; do
+    if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+      PYTHON="$p"; break
+    fi
+  done
+fi
+[ -n "$PYTHON" ] || { echo "ERROR: python3 (3.9 or later) is required" >&2; exit 1; }
+
+# -I: ignore PYTHON* variables and user site-packages; the script needs only the stdlib.
+exec "$PYTHON" -I "$PROJECT_DIR/scripts/ll_stt.py" "$@"

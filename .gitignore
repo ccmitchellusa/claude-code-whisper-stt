@@ -1,0 +1,14 @@
+# Models are large binaries; install.sh fetches and hash-verifies them into the data dir.
+*.bin
+*.part
+
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+uv.lock
+
+# Type declarations the engine lays beside the plugin; never committed.
+claude-code-plugin/.claude-plugin/types/
+node_modules/

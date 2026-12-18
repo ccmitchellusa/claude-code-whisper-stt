@@ -1,0 +1,13 @@
+{
+  "name": "whisper-stt-plugins",
+  "owner": {
+    "name": "ccmitchellusa"
+  },
+  "plugins": [
+    {
+      "name": "whisper-voice-input",
+      "source": "./claude-code-plugin"
+    }
+  ],
+  "description": "Voice input for Claude Code with local whisper.cpp speech to text."
+}

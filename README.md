@@ -1,0 +1,257 @@
+# Whisper speech to text for Claude Code
+
+Talk to Claude Code instead of typing. `/listen` records from your microphone
+until you pause, transcribes the recording on your own machine with
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp), and puts the text in the
+prompt box for you to review and send. The same engine runs as a local
+OpenAI-compatible transcription server (`POST /v1/audio/transcriptions` on
+127.0.0.1), so AICP Chat on a local deployment, or any other OpenAI-style
+client, can use it too.
+
+It is the listening half of [claude-code-piper-tts](https://github.com/ccmitchellusa/claude-code-piper-tts),
+and it shares that project's audio lock so the microphone never records Claude
+reading a response aloud.
+
+## Privacy: everything stays on this machine
+
+- Recording is a local ffmpeg (or sox) process reading the default input device.
+- Transcription is whisper.cpp running locally. No cloud API exists in this
+  project, and no audio, text or telemetry is sent anywhere.
+- Recordings are written to a private temporary directory and deleted once
+  transcribed. Use `--save` only if you want to keep one.
+- The server binds a loopback address only (a non-loopback `LLSTT_HOST` is
+  refused) and refuses browser requests.
+- Logs (`/tmp/ll-stt.log`) record durations, sizes and error codes, never audio
+  or words.
+- Recording starts only when you ask for it (`/listen`, `ll-stt listen`).
+  Nothing listens in the background.
+
+The only network use is the one-time model download from Hugging Face, pinned
+to one immutable revision and checked against a SHA-256.
+
+## Why whisper.cpp
+
+whisper.cpp was chosen over faster-whisper for three reasons:
+
+- **Speed on Apple silicon.** whisper.cpp uses Metal. On an M-series Mac,
+  base.en transcribes the bundled 3.5 s sample in about 0.1 s with the model
+  warm in `whisper-server`, and in about 0.6 s cold through `whisper-cli`.
+  faster-whisper (CTranslate2) has no Metal backend and runs on CPU on a Mac.
+- **No Python dependencies.** It is one Homebrew package (`brew install
+  whisper-cpp`) that provides `whisper-cli` and `whisper-server`. This project's
+  own code uses only the Python standard library, so there is no virtualenv,
+  numpy or onnxruntime to keep working.
+- **Warm server built in.** `whisper-server` keeps a model in memory, which
+  `ll-stt serve` runs behind its OpenAI-compatible front end. This mirrors the
+  warm Piper daemon in the TTS project.
+
+## Install
+
+```bash
+./install.sh
+```
+
+The installer checks for `python3` (3.9 or later, which macOS provides),
+`curl`, whisper.cpp and ffmpeg, and offers to `brew install` whatever is
+missing. It writes `~/.config/ll-stt/config.sh` (an existing config is kept),
+downloads the model and **verifies its hash**, then starts the server. It does
+not touch Claude Code's settings.
+
+Flags:
+
+- `--model NAME`: install and select another model (default `base.en`)
+- `--no-server`: do not start the server
+- `--with-plugin`: also add this repo as a Claude Code plugin marketplace and
+  install the plugin
+- `-y`, `--yes`: never prompt, and install missing Homebrew packages without
+  asking. When stdin is not a terminal the installer never prompts, and missing
+  packages are reported instead of installed.
+
+Prerequisites, if you prefer to install them yourself:
+
+```bash
+brew install whisper-cpp ffmpeg
+```
+
+sox (`brew install sox`, whose `rec` records audio) also works as the recorder,
+but ffmpeg is still needed to transcribe anything other than 16 kHz mono WAV.
+
+### Microphone permission (macOS)
+
+macOS asks for microphone access the first time a program records, and it asks
+on behalf of the **terminal app** (Terminal, iTerm2, Ghostty, the VS Code
+terminal and so on), not ffmpeg. Run `bin/ll-stt mic-test` once and allow the
+prompt. If access was denied, macOS hands the recorder pure digital silence;
+`ll-stt` detects this and reports `microphone_silent`. To fix it, enable your
+terminal in **System Settings > Privacy & Security > Microphone**, then restart
+the terminal.
+
+## Usage
+
+```bash
+bin/ll-stt listen                 # speak; a 1.5 s pause ends it; the text is printed
+bin/ll-stt listen --until stop    # push to talk: record until 'll-stt stop' (or the 30 s cap)
+bin/ll-stt stop                   # finish now and transcribe
+bin/ll-stt cancel                 # discard the recording
+bin/ll-stt transcribe memo.m4a    # any format ffmpeg reads
+bin/ll-stt mic-test               # three seconds, then the level and a verdict
+bin/ll-stt status                 # model, recorder, server, TTS lock
+bin/ll-stt models                 # list; models install|use|rm NAME
+bin/ll-stt serve start|stop|restart|status|logs
+```
+
+Add `--json` to any command for machine-readable output.
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 nothing heard, 4 cancelled.
+
+Pipe it anywhere:
+
+```bash
+bin/ll-stt listen | pbcopy
+```
+
+How listening ends: the first 300 ms measure the room's noise floor. A 30 ms
+frame counts as speech when it is louder than both `LLSTT_SPEECH_DB` (-45 dBFS)
+and the floor plus `LLSTT_SPEECH_MARGIN_DB` (10 dB). After speech, a pause of
+`LLSTT_SILENCE_SECONDS` (1.5 s) ends the recording; with no speech within
+`LLSTT_START_TIMEOUT` (8 s) it gives up with "nothing heard". `LLSTT_MAX_SECONDS`
+(30 s) caps every recording. Long leading and trailing silence is trimmed
+before transcription, because Whisper tends to invent words in silence.
+
+Configuration lives in `~/.config/ll-stt/config.sh`; `config.example.sh`
+documents every option. Environment variables override the file:
+
+```bash
+LLSTT_MODEL=small.en bin/ll-stt transcribe interview.wav
+```
+
+## Claude Code plugin
+
+`claude-code-plugin/` is a Claude Code plugin (`whisper-voice-input`):
+
+- **`/listen`**: start listening. The status line shows `mic: listening…`.
+  Pause and the transcript lands in the prompt box at the cursor, shown in
+  italics until you edit it. Review it, edit it, press Enter. `/listen` again
+  while listening finishes at once. `/listen hold` records until `/listen`
+  again (push to talk), and `/listen cancel` discards. The command runs
+  immediately even while Claude is working, so you can dictate the next prompt
+  during a turn.
+- **Mode**: `draft` (the default) leaves the text in the box. `send` submits it
+  as your prompt straight away. Draft is the default because speech
+  recognition makes mistakes, and a wrong word in an instruction to an agent is
+  worth catching first.
+- **`/listen-panel`**: the Voice Input pane. It shows model, language,
+  recorder, server state and TTS lock, plus buttons for Listen, Listen until
+  stopped, Stop and transcribe, Cancel and Mic test. It also has toggles for
+  mode (draft or send), how listening ends (pause or stop only) and the TTS
+  policy, a server start/stop button, the last transcript, and the model list
+  with Use / Install and use.
+
+Install it from this repo as a marketplace:
+
+```bash
+claude plugin marketplace add /path/to/claude-code-whisper-stt
+claude plugin install whisper-voice-input@whisper-stt-plugins
+# or, for one session:
+claude --plugin-dir /path/to/claude-code-whisper-stt/claude-code-plugin
+```
+
+Then set `projectDir` (plugin `whisper-voice-input`, in `/config`) to the
+absolute path of this checkout; a leading `~` is expanded. An installed plugin
+runs from the plugin cache and cannot find the checkout on its own. Until you
+set it, the pane shows a single red line saying so.
+
+In the pane, `l` starts listening, `h` starts push to talk, `s` stops and
+transcribes, `c` cancels and `t` runs the mic test.
+
+## Living with Piper TTS
+
+When [claude-code-piper-tts](https://github.com/ccmitchellusa/claude-code-piper-tts)
+is installed, Claude may be talking when you want to speak. Its speech must not
+end up in your transcript, so while recording, `ll-stt` holds Piper's audio
+lock (`/tmp/ll-tts-audio.lock`, the same `mkdir` lock with a pid and host file)
+under the host name `stt`:
+
+- **Queued and new utterances wait.** Piper's `serial` mode (its default)
+  waits for the lock, so whatever Claude wants to say next is held until you
+  stop talking, then plays. Nothing is lost.
+- **What is already playing** follows `LLSTT_TTS_POLICY` (`ll-stt tts ...` or
+  the pane):
+  - `stop` (default): end the current utterance at once. Only processes named
+    in Piper's own `/tmp/ll-tts-playing.*.pid` files that really are audio
+    players are signalled, so no other audio on the Mac is touched.
+  - `wait`: let it finish first, up to `LLSTT_TTS_WAIT` (30 s).
+  - `ignore`: no coordination at all.
+- The lock is released as soon as recording ends, before transcription, so
+  speech resumes without waiting for Whisper.
+
+Two limits follow from Piper's design. Its `parallel` and `preempt` modes do not
+take the lock, so they can still talk over a recording; use `serial`. Piper
+waits at most `LLTTS_QUEUE_TIMEOUT` (60 s) before taking a lock anyway, so keep
+`LLSTT_MAX_SECONDS` below that (the default is 30). If this process is killed,
+the lock is left holding a dead pid, which Piper already treats as stale.
+
+## AICP
+
+`ll-stt serve` is a drop-in endpoint for AICP local's `openai-compatible` STT
+provider. From a Rancher Desktop pod it is
+`http://192.168.5.2:5112/v1`. The contract, settings and verification are in
+[docs/aicp-integration.md](docs/aicp-integration.md).
+
+## Models and licensing
+
+Models are **not** committed. `install.sh` and `ll-stt models install` fetch
+them from one pinned revision of
+[ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) and refuse
+any file whose SHA-256 differs from `models/manifest.json`. After a file is
+verified once, a marker records its hash, size and modification time, so later
+runs do not rehash 150 MB every time.
+
+| Model | Size | Notes |
+| --- | --- | --- |
+| tiny.en | 78 MB | fastest, least accurate |
+| **base.en** | 148 MB | default; good dictation accuracy |
+| small.en | 488 MB | better on names and jargon; about 3x slower |
+| tiny, base, small | 78 to 488 MB | multilingual; set `LLSTT_LANGUAGE` or pass a language |
+
+The OpenAI Whisper weights are MIT licensed, and whisper.cpp and its GGML
+conversions are MIT. This project only runs the whisper.cpp binaries as separate
+processes. Models live in `~/.local/share/ll-stt/models` (`LLSTT_DATA_DIR`,
+`LLSTT_MODEL_DIR`); `LLSTT_MODEL_SOURCE_DIR` copies from a local folder instead
+of downloading, still hash-checked.
+
+## Layout
+
+```
+bin/ll-stt               the CLI (sources the config, runs scripts/ll_stt.py)
+scripts/ll_stt.py        recording, silence detection, TTS lock, models, transcription
+scripts/stt_server.py    the OpenAI-compatible HTTP server
+models/manifest.json     pinned model revision and hashes
+claude-code-plugin/      the Claude Code plugin (/listen, Voice Input pane)
+install.sh, config.example.sh
+```
+
+Configuration is `~/.config/ll-stt/config.sh`. Data (models, pid files, the
+whisper-server socket) is in `~/.local/share/ll-stt`. The log is
+`/tmp/ll-stt.log`.
+
+## Tests
+
+```bash
+uv run pytest                          # CLI, server contract, TTS lock, installer
+claude plugin test claude-code-plugin  # the plugin, against a mocked engine
+claude plugin validate claude-code-plugin
+```
+
+No test uses a real microphone or plays sound. Listening is tested by having
+ffmpeg read a file in real time as if it were the input device
+(`LLSTT_FFMPEG_INPUT`), so silence detection, trimming and the TTS lock run as
+they do live. The lock tests use lock directories and stand-in processes. The
+transcription tests use `tests/fixtures/fox.wav`, a 3.5 s sentence synthesized
+locally with Piper's public-domain `en_US-ljspeech-high` voice. They are
+skipped when whisper.cpp or a model (tiny.en or base.en in
+`~/.local/share/ll-stt/models`, or `LLSTT_TEST_MODEL_DIR`) is missing.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

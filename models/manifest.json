@@ -1,0 +1,58 @@
+{
+  "comment": "Whisper GGML models for whisper.cpp, pinned to one immutable Hugging Face revision. install.sh and 'll-stt models install' refuse any download whose SHA-256 differs from the value here.",
+  "source": "https://huggingface.co/ggerganov/whisper.cpp",
+  "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+  "base_url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1",
+  "default_model": "base.en",
+  "license_note": "OpenAI Whisper weights are MIT licensed (https://github.com/openai/whisper/blob/main/LICENSE); the GGML conversions are distributed by the whisper.cpp project, also MIT.",
+  "models": {
+    "tiny.en": {
+      "file": "ggml-tiny.en.bin",
+      "bytes": 77704715,
+      "sha256": "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+      "english_only": true,
+      "license": "MIT",
+      "description": "Fastest, least accurate. English only."
+    },
+    "base.en": {
+      "file": "ggml-base.en.bin",
+      "bytes": 147964211,
+      "sha256": "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+      "english_only": true,
+      "license": "MIT",
+      "description": "Default. Good dictation accuracy at well under a second per utterance on Apple silicon. English only."
+    },
+    "small.en": {
+      "file": "ggml-small.en.bin",
+      "bytes": 487614201,
+      "sha256": "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
+      "english_only": true,
+      "license": "MIT",
+      "description": "More accurate on names and jargon; roughly three times slower than base.en. English only."
+    },
+    "tiny": {
+      "file": "ggml-tiny.bin",
+      "bytes": 77691713,
+      "sha256": "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+      "english_only": false,
+      "license": "MIT",
+      "description": "Multilingual tiny model."
+    },
+    "base": {
+      "file": "ggml-base.bin",
+      "bytes": 147951465,
+      "sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+      "english_only": false,
+      "license": "MIT",
+      "description": "Multilingual base model; set LLSTT_LANGUAGE or send a language per request."
+    },
+    "small": {
+      "file": "ggml-small.bin",
+      "bytes": 487601967,
+      "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+      "english_only": false,
+      "license": "MIT",
+      "description": "Multilingual small model."
+    }
+  }
+}
