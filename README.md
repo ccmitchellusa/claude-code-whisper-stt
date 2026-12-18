@@ -146,10 +146,8 @@ LLSTT_MODEL=small.en bin/ll-stt transcribe interview.wav
   worth catching first.
 - **`/listen on` / `/listen off`**: hands-free (below). While it is on, `/listen`
   alone just reminds you to speak.
-- **`/listen-panel`**: with the Piper TTS plugin installed, voice input appears
-  as a **Voice input** section of Piper's Voice pane, under the voice settings,
-  and `/listen-panel` opens that pane. Without Piper it is a separate
-  Voice Input pane. It shows model, language,
+- **`/listen-panel`**: opens the Voice Input pane, which this plugin owns (the
+  Piper TTS plugin keeps its own Voice pane for speech output). It shows model, language,
   recorder, server state and TTS lock, plus buttons for Listen, Listen until
   stopped, Stop and transcribe, Cancel and Mic test. It also has toggles for
   mode (draft or send), how listening ends (pause or stop only) and the TTS
@@ -172,7 +170,7 @@ set it, the pane shows a single red line saying so.
 
 In the pane, `f` turns hands-free on or off, `l` starts listening, `h` starts
 push to talk, `x` stops and transcribes, `c` cancels and `k` runs the mic
-test. None of these keys clash with the Piper Voice pane's own. The section
+test. None of these keys clash with the Piper Voice pane's own. The pane
 shows the hands-free indicator, model, mode, wake word, barge-in mode
 (`ll-stt barge pause|duck|stop|off`), the control words, the mic test and
 the server.

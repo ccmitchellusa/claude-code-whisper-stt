@@ -75,3 +75,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Claude Code plugin `whisper-voice-input`: `/listen` puts the transcript in the
   prompt box (draft) or sends it, and `/listen-panel` opens the Voice Input pane.
 - Installer, tests and AICP integration notes.
+
+### Changed (2026-12-18)
+- Voice input has its own Voice Input pane again; it no longer draws inside the Piper TTS plugin's Voice pane (each plugin owns its pane). `/listen-panel` opens it.

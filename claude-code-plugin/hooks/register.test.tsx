@@ -323,58 +323,16 @@ test('a missing projectDir shows the red Set projectDir line', { options: { proj
 })
 
 
-const PIPER_PANE = { ...PANE, plugin: 'piper-voice', requestId: 'voice', props: { ...PANE.props, title: 'Voice' } } as const
-
-test('with the Piper plugin, /listen-panel opens its Voice pane', { options: OPTIONS }, async ($, on) => {
+test('with the Piper plugin installed, /listen-panel still opens its own pane and leaves Piper\'s alone', { options: OPTIONS }, async ($, on) => {
   const w = world(on, { piper: true })
   const clock = mock.clock(on)
   await start($)
-
   const out = await $.command.run({ command: 'listen-panel' } as any)
-  expect(out.text).toMatch(/^Opening the Voice pane/)
+  expect(out.text).toBe('Voice Input pane opened.')
   await clock.advance(400)
-  expect(w.piperRuns).toEqual(['voice-panel'])
-  expect(w.opened.filter(o => o.id === 'voice-input')).toEqual([])
-})
-
-test("voice input is appended under Piper's own Voice pane", { options: OPTIONS }, async ($, on) => {
-  const w = world(on, { piper: true })
-  mock.clock(on)
-  // Beneath this plugin, a stand-in for the Piper plugin's drawing of its pane.
-  on('ui.render', { component: 'Pane', requestId: 'voice', plugin: '*' } as any, ($, e: any) => {
-    const { Text } = $.ui.resolve(e) as any
-    return <Text>Piper voice settings</Text>
-  })
-  await start($)
-
-  const ui = await $.ui.mount(PIPER_PANE as any)
-  const texts = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
-  const piperAt = texts.indexOf('Piper voice settings')
-  const ours = texts.indexOf('Voice input')
-  expect(piperAt).toBeGreaterThanOrEqual(0)
-  expect(ours).toBeGreaterThan(piperAt) // Piper's settings first, ours after
-  expect(texts.some((x: string) => /model base\.en/.test(x))).toBe(true)
-  expect(texts.some((x: string) => /control words/.test(x))).toBe(true)
-  // Our buttons work from inside Piper's pane.
-  await ui.press({ key: 'barge:duck', plugin: 'whisper-voice-input' } as any)
-  expect(w.runs).toContain('barge duck')
-  await ui.unmount()
-})
-
-test("the HANDS-FREE ON line shows in Piper's Voice pane too", { options: OPTIONS }, async ($, on) => {
-  const w = world(on, { piper: true })
-  const clock = mock.clock(on)
-  on('ui.render', { component: 'Pane', requestId: 'voice', plugin: '*' } as any, ($, e: any) => {
-    const { Text } = $.ui.resolve(e) as any
-    return <Text>Piper voice settings</Text>
-  })
-  await start($)
-  await $.command.run({ command: 'listen', args: 'on' } as any)
-  await clock.advance(400)
-  const ui = await $.ui.mount(PIPER_PANE as any)
-  expect((await ui.find({ type: 'Text', text: /HANDS-FREE ON/ }))?.props.color).toBe('red')
-  await ui.unmount()
-  expect(w.runs).toContain('handsfree on --json')
+  expect(w.piperRuns).toEqual([])
+  expect(w.opened.filter(o => o.id === 'voice-input').length).toBeGreaterThan(0)
+  expect(w.opened.filter(o => o.id === 'voice')).toEqual([])
 })
 
 test('without the Piper plugin, the standalone pane carries everything', { options: OPTIONS }, async ($, on) => {

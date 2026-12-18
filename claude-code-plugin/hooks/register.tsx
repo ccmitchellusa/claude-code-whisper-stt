@@ -11,9 +11,6 @@ import type { HandsFreeState, ListenResult, SttStatus } from '../types'
 // the CLI writes (<data_dir>/run/inbox/*.json) and this plugin acknowledges (*.ack) once delivered.
 // /listen-panel opens the Voice Input pane: status, model, mic test, mode, hands-free, TTS policy, models.
 const PANE = 'voice-input'
-const SHARED_PANE = 'voice'
-const PIPER_PLUGIN = 'piper-voice'
-const PIPER_PANEL = 'voice-panel'
 const REFRESH_MS = 15000
 const SLOW = 600000
 
@@ -39,7 +36,6 @@ const REASONS: Record<string, string> = {
   stopped: 'turned off', exited: 'stopped unexpectedly',
 }
 let handsOn = false
-let openPiperPane = false
 let delivering = false
 
 async function projectDir($: any) {
@@ -278,7 +274,7 @@ async function toggle($: any, until?: string) {
   return until === 'stop' ? 'Listening until /listen again (or the time limit).' : 'Listening… pause to finish, or /listen again.'
 }
 
-// The Voice input section: the whole standalone pane, or a section appended to Piper's Voice pane.
+// The Voice Input pane's contents (this plugin owns its pane; Piper's speech output has its own Voice pane).
 async function voiceSection($: any, e: any) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const s = await read($, status)
@@ -430,11 +426,6 @@ export const register: Register = (on, options) => {
       void listenJob($, until || undefined)
     })
     $.clock.every(300, () => pumpHands($))
-    $.clock.every(PUMP_MS, () => {
-      if (!openPiperPane) return
-      openPiperPane = false
-      void $.command.run({ command: PIPER_PANEL, args: '' } as any).catch(() => undefined)
-    })
     return started
   })
 
@@ -468,40 +459,10 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'listen-panel' }, async $ => {
     await refresh($)
-    // With the Piper TTS plugin, voice input lives in its Voice pane; open that one.
-    let piper = false
-    try {
-      piper = (await $.command.list()).some((c: any) => c.name === PIPER_PANEL)
-    } catch {
-      piper = false
-    }
-    if (piper) {
-      // A command.run hook may not run another command (it would wait on itself); the session clock opens it.
-      openPiperPane = true
-      return { text: 'Opening the Voice pane (voice input is under the voice settings).' }
-    }
+    // Each plugin owns its own pane (owner, 2026-12-18): speech input here, Piper's speech output in its Voice pane.
     await $.ui.open({ id: PANE, title: 'Voice Input' })
     return { text: 'Voice Input pane opened.' }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => voiceSection($, e))
-
-  // With the Piper TTS plugin, its Voice pane (id 'voice') shows these settings too, under its own: whatever
-  // renders beneath this hook (Piper's tree) comes first. Piper's hook calls next as well, so the order of the
-  // two plugins does not matter.
-  // The matcher hears every plugin's 'voice' pane ('*'); anyone's but Piper's passes through untouched.
-  on('ui.render', { component: 'Pane', requestId: SHARED_PANE, plugin: '*' }, async ($, e, next) => {
-    const owner = (e as any).plugin
-    if (owner && owner !== PIPER_PLUGIN) return next(e)
-    const base = await next(e)
-    const { Box, Text } = $.ui.resolve(e)
-    const section = await voiceSection($, e)
-    return (
-      <Box flexDirection="column">
-        {base}
-        <Text bold>Voice input</Text>
-        {section}
-      </Box>
-    )
-  })
 }
