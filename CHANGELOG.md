@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hands-free (feat/full-duplex)
+
+#### Added
+
+- `ll-stt handsfree on|off|status|run`: continuous listening with VAD
+  segmentation, and `/listen on|off` in the Claude Code plugin.
+- Echo cancellation through a Swift capture helper on macOS voice processing
+  (`ll-stt build-helper`), with a half-duplex fallback that mutes the mic
+  while TTS speaks.
+- Barge-in: speaking over Piper runs its stop command and holds its audio lock
+  until the utterance ends.
+- Wake-word gate ("Claude, …", configurable, or `always`) with a follow-up
+  window after a bare wake word.
+- Privacy controls: an explicit on/off, a pane indicator and status line,
+  pausing with the mic closed on screen lock or pause files, a maximum session
+  length, and turning off when the Claude Code session ends.
+- `ll-stt aec-test` to measure echo leakage and double-talk word error rate.
+
 ### 2026-12-18
 
 #### Added

@@ -28,7 +28,30 @@ export type SttStatus = {
   tts_lock: { held: boolean; host: string }
   config: string
   data_dir: string
+  handsfree?: HandsFreeState
+  capture_helper?: string | null
+  aec?: 'auto' | 'on' | 'off'
+  wake?: 'wake' | 'always'
+  wake_words?: string[]
   models: ModelInfo[]
+}
+
+export type HandsFreeState = {
+  on: boolean
+  state: 'listening' | 'paused' | 'off'
+  reason?: string
+  aec?: boolean
+  duplex?: 'full' | 'half'
+  capture?: string
+  pid?: number
+  started?: number
+  ends_at?: number
+  wake?: 'wake' | 'always'
+  wake_words?: string[]
+  utterances?: number
+  accepted?: number
+  ignored?: number
+  barge_ins?: number
 }
 
 export type ListenResult = {
@@ -48,6 +71,7 @@ declare module 'claude-code' {
       phase: Shaped<string>
       note: Shaped<string>
       last: Shaped<string>
+      hands: Shaped<HandsFreeState | null>
     }
   }
 }

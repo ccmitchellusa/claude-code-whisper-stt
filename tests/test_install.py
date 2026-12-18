@@ -39,7 +39,7 @@ def sandbox(tmp_path):
 
 
 def run(env, *args):
-    return subprocess.run(["bash", str(ROOT / "install.sh"), *args], env=env, capture_output=True, text=True,
+    return subprocess.run(["bash", str(ROOT / "install.sh"), "--no-helper", *args], env=env, capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, timeout=60)
 
 

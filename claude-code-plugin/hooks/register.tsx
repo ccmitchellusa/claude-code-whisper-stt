@@ -1,12 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { ListenResult, SttStatus } from '../types'
+import type { HandsFreeState, ListenResult, SttStatus } from '../types'
 
 // Voice input over bin/ll-stt of the claude-code-whisper-stt checkout. /listen records from the microphone until
 // a pause, transcribes on this machine with whisper.cpp and puts the text in the prompt box as a draft (mode
 // "draft", the default) or sends it (mode "send"). /listen while listening finishes the recording at once.
-// /listen-panel opens the Voice Input pane: status, model, mic test, mode, TTS policy, models.
+// /listen on|off is hands-free: continuous listening, echo-cancelled so Piper's speech is not heard, barge-in over
+// Piper, and a wake word ("Claude, ...") gating what becomes a prompt. Utterances arrive through a private inbox
+// the CLI writes (<data_dir>/run/inbox/*.json) and this plugin acknowledges (*.ack) once delivered.
+// /listen-panel opens the Voice Input pane: status, model, mic test, mode, hands-free, TTS policy, models.
 const PANE = 'voice-input'
 const REFRESH_MS = 15000
 const SLOW = 600000
@@ -16,6 +19,7 @@ const error = atom({ plugin: 'whisper-voice-input', key: 'error' } as const, '',
 const phase = atom({ plugin: 'whisper-voice-input', key: 'phase' } as const, '', { shape: 'phase-1' })
 const note = atom({ plugin: 'whisper-voice-input', key: 'note' } as const, '', { shape: 'note-1' })
 const last = atom({ plugin: 'whisper-voice-input', key: 'last' } as const, '', { shape: 'last-1' })
+const hands = atom({ plugin: 'whisper-voice-input', key: 'hands' } as const, null, { shape: 'hands-1' })
 
 type Options = { projectDir?: string }
 let opts: Options = {}
@@ -27,6 +31,12 @@ const PUMP_MS = 200
 
 const SET_PROJECT_DIR = 'Set projectDir to your claude-code-whisper-stt folder in /config (plugin whisper-voice-input)'
 const QUIET = new Set(['nothing_heard', 'cancelled'])
+const REASONS: Record<string, string> = {
+  screen_locked: 'screen locked', pause_file: 'orchestration paused', max_session: 'session time limit reached',
+  stopped: 'turned off', exited: 'stopped unexpectedly',
+}
+let handsOn = false
+let delivering = false
 
 async function projectDir($: any) {
   const dir = (opts.projectDir ?? '').trim()
@@ -79,6 +89,7 @@ async function refresh($: any) {
       return
     }
     await update($, status, () => s)
+    if (s.handsfree?.on && !handsOn) handsOn = true
     if ((await read($, error)) === SET_PROJECT_DIR) await update($, error, () => '')
     const up = (await $.ui.panes()).some((p: any) => p.id === PANE)
     if (up) await $.ui.open({ id: PANE, title: `Voice Input · ${s.mode}` })
@@ -165,6 +176,94 @@ async function micTest($: any) {
   }
 }
 
+function runDir(s: SttStatus | null) {
+  return s ? `${s.data_dir}/run` : ''
+}
+
+function handsLine(h: HandsFreeState | null) {
+  if (!h || !h.on) return undefined
+  if (h.state === 'paused') return `mic: hands-free paused (${REASONS[h.reason ?? ''] ?? h.reason})`
+  return `mic: hands-free ${h.duplex === 'full' ? 'listening' : 'listening (half duplex)'}`
+}
+
+// Read the CLI's hands-free state file and deliver what its inbox holds; every PUMP_MS while it is on.
+async function pumpHands($: any) {
+  if (!handsOn || delivering) return
+  delivering = true
+  try {
+    const s = await read($, status)
+    const dir = runDir(s)
+    if (!dir) return
+    let h: HandsFreeState | null = null
+    try {
+      h = JSON.parse(await $.fs.read(`${dir}/handsfree.json`)) as HandsFreeState
+    } catch {
+      h = null
+    }
+    const before = await read($, hands)
+    if (JSON.stringify(before) !== JSON.stringify(h)) {
+      await update($, hands, () => h)
+      $.ui.status(handsLine(h))
+      if (h && !h.on && before?.on) await update($, note, () => `Hands-free off: ${REASONS[h.reason ?? ''] ?? h.reason}`)
+    }
+    if (!h || !h.on) {
+      handsOn = false
+      $.ui.status(undefined)
+      return
+    }
+    let entries: { name: string; kind: string }[] = []
+    try {
+      entries = await $.fs.list(`${dir}/inbox`)
+    } catch {
+      entries = []
+    }
+    const names = new Set(entries.map(e => e.name))
+    const items = entries.filter(e => e.kind === 'file' && e.name.endsWith('.json') && !names.has(e.name.replace(/\.json$/, '.ack')))
+      .map(e => e.name).sort()
+    for (const name of items) {
+      let text = ''
+      try {
+        text = String((JSON.parse(await $.fs.read(`${dir}/inbox/${name}`)) as { text?: string }).text ?? '').trim()
+      } catch {
+        continue
+      }
+      await $.fs.write(`${dir}/inbox/${name.replace(/\.json$/, '.ack')}`, '')
+      if (text) await deliver($, text, s?.mode ?? 'draft')
+    }
+  } finally {
+    delivering = false
+  }
+}
+
+async function handsFree($: any, on: boolean) {
+  await update($, error, () => '')
+  if (await needsProjectDir($)) {
+    await update($, error, () => SET_PROJECT_DIR)
+    return SET_PROJECT_DIR
+  }
+  const r = await run($, ['handsfree', on ? 'on' : 'off', '--json'], 30000)
+  const out = parse<HandsFreeState & { stopped?: boolean; error?: { message: string } }>(r.stdout)
+  if (r.exitCode !== 0 || out?.error) {
+    const msg = out?.error?.message ?? firstLine(r, 'hands-free failed')
+    await update($, error, () => msg)
+    return msg
+  }
+  await refresh($)
+  if (on) {
+    handsOn = Boolean(out?.on)
+    await update($, hands, () => out ?? null)
+    $.ui.status(handsLine(out ?? null))
+    const s = await read($, status)
+    const gate = s?.wake === 'always' ? 'every utterance becomes a prompt' : `start with "${(s?.wake_words?.[0] ?? 'claude').replace(/^./, c => c.toUpperCase())}, …"`
+    const duplex = out?.duplex === 'full' ? 'echo-cancelled, you can talk over Claude' : 'half duplex: the mic is muted while Claude speaks'
+    return out?.on ? `Hands-free on (${duplex}); ${gate}. /listen off to stop.` : `Hands-free did not start: ${out?.reason ?? 'unknown'}`
+  }
+  handsOn = false
+  $.ui.status(undefined)
+  await update($, hands, () => null)
+  return out?.stopped ? 'Hands-free off.' : 'Hands-free was not on.'
+}
+
 // Start listening, or finish the recording in progress.
 async function toggle($: any, until?: string) {
   if ((await read($, phase)) === 'listening') {
@@ -180,9 +279,15 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    await $.command.register({ name: 'listen', description: 'Speak a prompt: record, transcribe locally, review in the prompt box', argumentHint: '[stop|cancel|hold]', immediate: true })
+    await $.command.register({ name: 'listen', description: 'Speak a prompt: record, transcribe locally, review in the prompt box', argumentHint: '[on|off|hold|stop|cancel]', immediate: true })
     await $.command.register({ name: 'listen-panel', description: 'Open the Voice Input pane: status, model, mic test, mode' })
     await refresh($)
+    // Hands-free already on (started earlier, or from a terminal): show it and deliver its utterances here too.
+    const s0 = await read($, status)
+    if (s0?.handsfree?.on) {
+      handsOn = true
+      $.ui.status(handsLine(s0.handsfree))
+    }
     $.clock.every(REFRESH_MS, () => refresh($))
     $.clock.every(PUMP_MS, () => {
       if (pending === null) return
@@ -190,6 +295,7 @@ export const register: Register = (on, options) => {
       pending = null
       void listenJob($, until || undefined)
     })
+    $.clock.every(300, () => pumpHands($))
     return started
   })
 
@@ -203,7 +309,22 @@ export const register: Register = (on, options) => {
       await run($, ['stop'])
       return { text: 'Finishing the recording…' }
     }
+    if (arg === 'on' || arg === 'off') return { text: await handsFree($, arg === 'on') }
+    if (handsOn) return { text: 'Hands-free is on: just speak (/listen off to stop).' }
     return { text: await toggle($, arg === 'hold' ? 'stop' : undefined) }
+  })
+
+  // Privacy: the microphone does not outlive the session that turned it on (a /clear keeps it).
+  on('session.end', async ($, e, next) => {
+    if (handsOn && (e as any).reason !== 'clear') {
+      try {
+        await run($, ['handsfree', 'off'], 10000)
+      } catch {
+        // the CLI's maximum session length still ends it
+      }
+      handsOn = false
+    }
+    return next(e)
   })
 
   on('command.run', { command: 'listen-panel' }, async $ => {
@@ -219,6 +340,7 @@ export const register: Register = (on, options) => {
     const busy = await read($, phase)
     const msg = await read($, note)
     const heard = await read($, last)
+    const hs = await read($, hands)
 
     if (!s) {
       return (
@@ -241,8 +363,17 @@ export const register: Register = (on, options) => {
       !s.model_installed && `model ${s.model} not installed`,
     ].filter(Boolean) as string[]
 
+    const hfOn = Boolean(hs?.on)
+    const until = hs?.ends_at ? new Date(hs.ends_at * 1000).toTimeString().slice(0, 5) : ''
+    const indicator = !hfOn
+      ? <Text dimColor>○ hands-free off</Text>
+      : hs?.state === 'paused'
+        ? <Text bold color="yellow">❚❚ HANDS-FREE PAUSED: {REASONS[hs?.reason ?? ''] ?? hs?.reason} (resumes by itself; off at {until})</Text>
+        : <Text bold color="red">● HANDS-FREE ON: microphone open · {hs?.duplex === 'full' ? 'echo-cancelled, barge-in on' : 'half duplex (muted while TTS speaks)'} · {hs?.wake === 'always' ? 'every utterance' : `wake word "${hs?.wake_words?.[0] ?? 'claude'}"`} · off at {until} · {hs?.accepted ?? 0}/{hs?.utterances ?? 0} accepted</Text>
+
     return (
       <Box flexDirection="column">
+        {indicator}
         <Text>
           model {s.model} · {s.language} · recorder {s.recorder} · server{' '}
           <Text color={s.server === 'up' ? 'green' : 'yellow'}>{s.server}</Text>
@@ -254,10 +385,13 @@ export const register: Register = (on, options) => {
         {err === '' && busy === '' && msg !== '' && <Text dimColor>{msg}</Text>}
 
         <Box flexDirection="row" gap={2}>
-          {!listening && (
+          <Button plain key="handsfree" hotkey="f" onPress={() => { void handsFree($, !hfOn) }}>
+            <Text bold color={hfOn ? 'red' : undefined}>{hfOn ? 'Hands-free off' : 'Hands-free on'}</Text>
+          </Button>
+          {!listening && !hfOn && (
             <Button plain key="listen" hotkey="l" onPress={() => { void toggle($) }}><Text bold>Listen</Text></Button>
           )}
-          {!listening && (
+          {!listening && !hfOn && (
             <Button plain key="hold" hotkey="h" onPress={() => { void toggle($, 'stop') }}><Text bold>Listen until stopped</Text></Button>
           )}
           {listening && (
@@ -276,6 +410,12 @@ export const register: Register = (on, options) => {
           <Text dimColor>mode</Text>
           {choice('mode:draft', 'draft (review first)', s.mode === 'draft', ['mode', 'draft'])}
           {choice('mode:send', 'send immediately', s.mode === 'send', ['mode', 'send'])}
+        </Box>
+        <Box flexDirection="row" gap={1}>
+          <Text dimColor>hands-free input</Text>
+          {choice('wake:wake', `wake word (${(s.wake_words ?? ['claude']).join(', ')})`, s.wake !== 'always', ['wake', 'wake'])}
+          {choice('wake:always', 'every utterance', s.wake === 'always', ['wake', 'always'])}
+          <Text dimColor>· echo cancellation {s.capture_helper ? (s.aec === 'off' ? 'off' : 'available') : 'not built (ll-stt build-helper)'}</Text>
         </Box>
         <Box flexDirection="row" gap={1}>
           <Text dimColor>ends on</Text>

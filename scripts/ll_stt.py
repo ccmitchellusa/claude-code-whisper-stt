@@ -114,6 +114,20 @@ class Settings:
         self.ffmpeg = _env("LLSTT_FFMPEG", shutil.which("ffmpeg") or "")
         self.sox_rec = _env("LLSTT_SOX_REC", shutil.which("rec") or "")
         self.log_path = Path(_env("LLSTT_LOG", "/tmp/ll-stt.log"))
+        # Hands-free (full duplex).
+        self.capture_helper = _env("LLSTT_CAPTURE_HELPER", str(self.data_dir / "bin" / "ll-stt-capture"))
+        self.aec = _env("LLSTT_AEC", "auto")  # auto | on | off
+        self.wake_mode = _env("LLSTT_WAKE", "wake")  # wake | always
+        self.wake_words = [w.strip() for w in _env("LLSTT_WAKE_WORDS", "claude,claud").split(",") if w.strip()]
+        self.barge_in = _env("LLSTT_BARGE_IN", "true") == "true"
+        self.piper_dir = _env("LLSTT_PIPER_DIR", "")
+        self.pause_files = [p.strip() for p in _env("LLSTT_PAUSE_FILES", "").split(",") if p.strip()]
+        self.hf_max_minutes = max(1.0, _num("LLSTT_HF_MAX_MINUTES", 60))
+        self.hf_end_silence = max(0.3, _num("LLSTT_HF_SILENCE_SECONDS", 0.8))
+        self.hf_min_speech = max(0.06, _num("LLSTT_HF_MIN_SPEECH_SECONDS", 0.25))
+        self.hf_followup_seconds = max(0.0, _num("LLSTT_HF_FOLLOWUP_SECONDS", 10))
+        self.hf_timestamps = _env("LLSTT_HF_TIMESTAMPS", "false") == "true"
+        self.hf_tts_tail = max(0.0, _num("LLSTT_HF_TTS_TAIL_SECONDS", 0.4))
 
     # -- derived
     @property
@@ -504,8 +518,11 @@ def server_health(s: Settings, timeout: float = 0.5) -> dict | None:
         return None
 
 
-def transcribe_via_server(s: Settings, wav: Path, model: str, language: str) -> dict:
-    body, ctype = multipart({"model": model, "language": language, "response_format": "verbose_json"},
+def transcribe_via_server(s: Settings, wav: Path, model: str, language: str, prompt: str = "") -> dict:
+    fields = {"model": model, "language": language, "response_format": "verbose_json"}
+    if prompt:
+        fields["prompt"] = prompt
+    body, ctype = multipart(fields,
                             {"file": ("recording.wav", wav.read_bytes(), "audio/wav")})
     req = urllib.request.Request(f"{s.base_url}/v1/audio/transcriptions", data=body, method="POST",
                                  headers={"Content-Type": ctype, "Accept": "application/json"})
@@ -513,7 +530,7 @@ def transcribe_via_server(s: Settings, wav: Path, model: str, language: str) -> 
         return json.loads(resp.read())
 
 
-def transcribe_file(s: Settings, src: Path, model: str | None = None, language: str | None = None) -> dict:
+def transcribe_file(s: Settings, src: Path, model: str | None = None, language: str | None = None, prompt: str = "") -> dict:
     """Transcribe a local file: through the warm server when it is up, else whisper-cli."""
     model = model or s.model
     lang = language_for(s, model, language)
@@ -524,12 +541,12 @@ def transcribe_file(s: Settings, src: Path, model: str | None = None, language: 
         result, backend = None, "whisper-cli"
         if server_health(s):
             try:
-                data = transcribe_via_server(s, wav, model, lang)
+                data = transcribe_via_server(s, wav, model, lang, prompt)
                 result, backend = {"text": data.get("text", ""), "language": data.get("language", lang)}, "server"
             except (OSError, ValueError, urllib.error.URLError) as exc:
                 log(s, f"server transcription failed ({exc}); falling back to whisper-cli")
         if result is None:
-            result = transcribe_cli(s, wav, model, lang)
+            result = transcribe_cli(s, wav, model, lang, prompt)
             if s.autostart and s.whisper_server and not server_health(s):
                 spawn_server(s)
     text = clean_text(result["text"])
@@ -756,6 +773,8 @@ def recording_pid_file(s: Settings) -> Path:
 
 
 def listen(s: Settings, until: str, max_seconds: float | None, save: str | None) -> dict:
+    if handsfree_status(s).get("on"):
+        raise SttError("busy", "hands-free listening is on; turn it off first ('ll-stt handsfree off')")
     pid_file = recording_pid_file(s)
     other = read_pid(pid_file)
     if other and other != os.getpid() and pid_alive(other):
@@ -873,8 +892,76 @@ def status(s: Settings) -> dict:
         "tts_lock": {"held": bool(lock_owner and pid_alive(lock_owner)), "host": lock_host},
         "config": str(s.config),
         "data_dir": str(s.data_dir),
+        "handsfree": handsfree_status(s),
+        "capture_helper": s.capture_helper if os.access(s.capture_helper, os.X_OK) else None,
+        "aec": s.aec,
+        "wake": s.wake_mode,
+        "wake_words": s.wake_words,
         "models": models,
     }
+
+
+def _handsfree():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.modules.setdefault("ll_stt", sys.modules[__name__])
+    import handsfree  # noqa: PLC0415
+    return handsfree
+
+
+def handsfree_status(s: Settings) -> dict:
+    return _handsfree().status(s)
+
+
+def build_helper(s: Settings, quiet: bool = False) -> str:
+    src = PROJECT_DIR / "helpers" / "ll-stt-capture.swift"
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        raise SttError("swiftc_missing", "swiftc was not found; install the Xcode Command Line Tools (xcode-select --install)")
+    out = Path(s.capture_helper)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".building")
+    if not quiet:
+        print(f"Building {out} (about 30 s)...")
+    proc = subprocess.run([swiftc, "-O", "-suppress-warnings", "-o", str(tmp), str(src)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise SttError("build_failed", "swiftc failed: " + proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "swiftc failed")
+    os.replace(tmp, out)
+    return str(out)
+
+
+def cmd_handsfree(s: Settings, args) -> int:
+    hf = _handsfree()
+    action = args.action or "status"
+    if action == "run":
+        return hf.run_foreground(s, args.json)
+    if action == "on":
+        st = hf.turn_on(s)
+        if args.json:
+            print(json.dumps(st))
+        elif st.get("on"):
+            gate = "every utterance" if s.wake_mode == "always" else f"wake word {s.wake_words[0] if s.wake_words else ''!r}"
+            until = time.strftime("%H:%M", time.localtime(st.get("ends_at", 0)))
+            reason = f" ({st['reason']})" if st.get("reason") else ""
+            print(f"Hands-free on: {st.get('state')}{reason}, {st.get('duplex', '?')} duplex, {gate}, until {until}")
+        else:
+            raise SttError("handsfree_failed", f"hands-free did not start ({st.get('reason', 'unknown')}); see {s.log_path}")
+        return 0
+    if action == "off":
+        stopped = hf.turn_off(s)
+        print(json.dumps({"stopped": stopped}) if args.json else ("Hands-free off." if stopped else "Hands-free was not on."))
+        return 0
+    st = hf.status(s)
+    print(json.dumps(st) if args.json else
+          (f"{st.get('state')}{': ' + st['reason'] if st.get('reason') else ''}"
+           + (f" · {st.get('duplex')} duplex · {st.get('accepted', 0)}/{st.get('utterances', 0)} utterances accepted" if st.get("on") else "")))
+    return 0
+
+
+def cmd_aec_test(s: Settings, args) -> int:
+    _handsfree()  # puts the script folder on sys.path
+    import aec_test  # noqa: PLC0415
+    return aec_test.run(s, args)
 
 
 # --------------------------------------------------------------------- cli --
@@ -991,7 +1078,7 @@ def choice(s: Settings, name: str, allowed: tuple[str, ...], value: str | None, 
         return 0
     if value not in allowed:
         raise SttError("usage", f"expected one of: {', '.join(allowed)}", EXIT_USAGE)
-    config_set(s, {"mode": "LLSTT_MODE", "tts": "LLSTT_TTS_POLICY", "until": "LLSTT_LISTEN_UNTIL"}[name], value)
+    config_set(s, {"mode": "LLSTT_MODE", "tts": "LLSTT_TTS_POLICY", "until": "LLSTT_LISTEN_UNTIL", "wake": "LLSTT_WAKE"}[name], value)
     print(json.dumps({name: value}) if as_json else f"{name}: {value}")
     return 0
 
@@ -1035,6 +1122,21 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("value", nargs="?")
         p.add_argument("--json", action="store_true", dest="json_sub")
+
+    p = sub.add_parser("handsfree", help="hands-free listening: on, off, status, or run in the foreground")
+    p.add_argument("action", nargs="?", choices=["on", "off", "status", "run"])
+    p.add_argument("--json", action="store_true", dest="json_sub")
+
+    p = sub.add_parser("wake", help="hands-free input gate: wake (needs the wake word) or always")
+    p.add_argument("value", nargs="?")
+    p.add_argument("--json", action="store_true", dest="json_sub")
+
+    sub.add_parser("build-helper", help="compile the Swift capture helper (echo cancellation)")
+
+    p = sub.add_parser("aec-test", help="measure echo cancellation: play TTS while you read a phrase")
+    p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--no-person", action="store_true", help="echo only: nobody speaks")
+    p.add_argument("--json", action="store_true", dest="json_sub")
 
     sub.add_parser("stop", help="finish the current recording now and transcribe it")
     sub.add_parser("cancel", help="discard the current recording")
@@ -1082,6 +1184,15 @@ def main(argv: list[str] | None = None) -> int:
             return choice(s, "tts", TTS_POLICIES, args.value, s.tts_policy, args.json)
         if args.command == "until":
             return choice(s, "until", LISTEN_UNTIL, args.value, s.listen_until, args.json)
+        if args.command == "handsfree":
+            return cmd_handsfree(s, args)
+        if args.command == "wake":
+            return choice(s, "wake", ("wake", "always"), args.value, s.wake_mode, args.json)
+        if args.command == "build-helper":
+            print(f"Built {build_helper(s)}")
+            return 0
+        if args.command == "aec-test":
+            return cmd_aec_test(s, args)
         if args.command == "stop":
             print("Finishing the recording." if signal_recording(s, signal.SIGUSR1) else "Not listening.")
             return 0

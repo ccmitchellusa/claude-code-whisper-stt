@@ -46,6 +46,27 @@
 # draft: put the transcript in the prompt box to review; send: submit it at once.
 : "${LLSTT_MODE:=draft}"; export LLSTT_MODE
 
+# --- hands-free (ll-stt handsfree on|off, /listen on|off) -------------------
+# Echo cancellation: auto (the Swift helper's macOS voice processing when built,
+# else half duplex), on (require it), off (half duplex: deaf while TTS speaks).
+: "${LLSTT_AEC:=auto}"; export LLSTT_AEC
+# wake: only utterances starting with a wake word become prompts; always: every one.
+: "${LLSTT_WAKE:=wake}"; export LLSTT_WAKE
+: "${LLSTT_WAKE_WORDS:=claude,claud}"; export LLSTT_WAKE_WORDS
+# After the wake word alone ("Claude."), the next utterance within this many seconds needs none.
+: "${LLSTT_HF_FOLLOWUP_SECONDS:=10}"; export LLSTT_HF_FOLLOWUP_SECONDS
+# The pause after speech that ends an utterance.
+: "${LLSTT_HF_SILENCE_SECONDS:=0.8}"; export LLSTT_HF_SILENCE_SECONDS
+# Hard limit: hands-free turns itself off after this many minutes.
+: "${LLSTT_HF_MAX_MINUTES:=60}"; export LLSTT_HF_MAX_MINUTES
+# Speaking over TTS stops it (barge-in). Needs echo cancellation.
+: "${LLSTT_BARGE_IN:=true}"; export LLSTT_BARGE_IN
+# The claude-code-piper-tts checkout, so barge-in uses its own 'stop' command
+# (otherwise only its audio players are stopped).
+# export LLSTT_PIPER_DIR=$HOME/Code/claude-code-piper-tts
+# Pause (microphone closed) while any of these files exists; comma-separated.
+# export LLSTT_PAUSE_FILES=$HOME/.local/share/my-orchestrator/paused.json
+
 # --- server -----------------------------------------------------------------
 # The OpenAI-compatible endpoint for AICP local and other clients. Loopback only.
 : "${LLSTT_PORT:=5112}"; export LLSTT_PORT

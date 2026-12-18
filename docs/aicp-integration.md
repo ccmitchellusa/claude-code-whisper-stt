@@ -138,6 +138,14 @@ curl -s http://127.0.0.1:5112/health
 To have it start at login, run `bin/ll-stt serve run` (foreground) from a
 launchd agent.
 
+## Push-to-talk only in AICP
+
+AICP offers full duplex only through a provider with a server-side streaming
+recognition API. `ll-stt serve` is batch (`/v1/audio/transcriptions`), so AICP
+Chat uses it for push-to-talk. Claude Code's hands-free mode (`/listen on`)
+is local to this project: the microphone, echo cancellation and segmentation
+run in `ll-stt`, and no streaming endpoint is exposed.
+
 ## Sharing the microphone with Claude Code
 
 The Claude Code `/listen` command and AICP Chat both use the same server for

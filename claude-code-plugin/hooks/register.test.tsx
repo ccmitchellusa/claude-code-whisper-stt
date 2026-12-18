@@ -55,6 +55,9 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
   const fills: { text: string; mode?: string }[] = []
   const submits: string[] = []
   const opened: { id: string; title?: string }[] = []
+  const files: Record<string, string> = {}
+  const writes: string[] = []
+  const statuses: (string | undefined)[] = []
   let panes: { id: string; title: string; isShown: boolean; isFocused: boolean; isPlaced: boolean }[] = []
   const listen = opts.listen ?? { exitCode: 0, stdout: JSON.stringify({ text: 'run the tests', model: 'base.en' }), stderr: '' }
   let release: (() => void) | null = null
@@ -66,6 +69,12 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
     if (e.argv[0] === 'bash' && e.argv[1] === SCRIPT) runs.push(e.argv.slice(2).join(' '))
     const cmd = e.argv[2]
     if (cmd === 'status') return { value: { ...base, exitCode: 0, stdout: JSON.stringify(opts.status ?? STATUS), stderr: '' } }
+    if (cmd === 'handsfree') {
+      const on = e.argv[3] === 'on'
+      const state = on ? HF_ON : { ...HF_ON, on: false, state: 'off', reason: 'stopped' }
+      files[`${RUN}/handsfree.json`] = JSON.stringify(state)
+      return { value: { ...base, exitCode: 0, stdout: JSON.stringify(on ? state : { stopped: true }), stderr: '' } }
+    }
     if (cmd === 'listen') {
       // Held open until the test sends `stop`, the way a real recording runs until a pause.
       if (held.current) await new Promise<void>(resolve => { release = resolve })
@@ -80,7 +89,10 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
   on('process.hookEnv', () => ({ value: {} }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('ui.status', () => ({ value: undefined }))
+  on('ui.status', (_, e: any) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
   on('ui.panes', () => ({ value: panes }))
   on('ui.open', (_, e) => {
     opened.push({ id: e.id, title: e.title })
@@ -88,6 +100,20 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
     return { value: { isPlaced: true } }
   })
   on('prompt.read', () => ({ value: opts.box ?? { text: '', cursor: 0 } }))
+  on('fs.read', (_, e: any) => {
+    if (!(e.path in files)) throw new Error(`ENOENT ${e.path}`)
+    return { value: files[e.path] as string }
+  })
+  on('fs.write', (_, e: any) => {
+    files[e.path] = e.text ?? ''
+    writes.push(e.path)
+    return { value: undefined }
+  })
+  on('fs.list', (_, e: any) => {
+    const dir = e.path.replace(/\/$/, '') + '/'
+    const names = Object.keys(files).filter(p => p.startsWith(dir) && !p.slice(dir.length).includes('/'))
+    return { value: names.map(p => ({ name: p.slice(dir.length), kind: 'file', size: (files[p] ?? '').length, mtimeMs: 0, isLink: false })) as any }
+  })
   on('prompt.fill', (_, e) => {
     fills.push({ text: e.text, mode: e.mode })
     return { isFilled: true, text: e.text, cursor: e.text.length }
@@ -96,10 +122,73 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
     submits.push(e.text)
     return { text: e.text }
   })
-  return { runs, fills, submits, opened, held }
+  return { runs, fills, submits, opened, held, files, writes, statuses }
 }
 
 const OPTIONS = { projectDir: PROJECT }
+const RUN = '/home/me/.local/share/ll-stt/run'
+const HF_ON = { on: true, state: 'listening', aec: true, duplex: 'full', wake: 'wake', wake_words: ['claude'], ends_at: 2000000000, utterances: 0, accepted: 0 }
+
+test('/listen on starts hands-free, shows it, and delivers inbox utterances as drafts', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+
+  const out = await $.command.run({ command: 'listen', args: 'on' } as any)
+  expect(out.text).toMatch(/^Hands-free on \(echo-cancelled/)
+  expect(w.runs).toContain('handsfree on --json')
+  expect(w.statuses).toContain('mic: hands-free listening')
+
+  w.files[`${RUN}/inbox/1-0001.json`] = JSON.stringify({ text: 'Run the tests.' })
+  await clock.advance(700)
+  expect(w.fills).toEqual([{ text: 'Run the tests.', mode: 'insert' }])
+  expect(w.writes).toContain(`${RUN}/inbox/1-0001.ack`)
+
+  // Delivered once only.
+  await clock.advance(700)
+  expect(w.fills.length).toBe(1)
+
+  const ui = await $.ui.mount(PANE)
+  expect((await ui.find({ type: 'Text', text: /HANDS-FREE ON/ }))?.props.color).toBe('red')
+  await ui.unmount()
+})
+
+test('a paused hands-free session says why, in the status line and the pane', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen', args: 'on' } as any)
+  w.files[`${RUN}/handsfree.json`] = JSON.stringify({ ...HF_ON, state: 'paused', reason: 'screen_locked' })
+  await clock.advance(700)
+  expect(w.statuses[w.statuses.length - 1]).toBe('mic: hands-free paused (screen locked)')
+  const ui = await $.ui.mount(PANE)
+  expect((await ui.find({ type: 'Text', text: /PAUSED: screen locked/ }))?.props.color).toBe('yellow')
+  await ui.unmount()
+})
+
+test('/listen off stops hands-free and clears the indicator', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen', args: 'on' } as any)
+  const out = await $.command.run({ command: 'listen', args: 'off' } as any)
+  expect(out.text).toBe('Hands-free off.')
+  expect(w.statuses[w.statuses.length - 1]).toBeUndefined()
+  await clock.advance(700)
+  w.files[`${RUN}/inbox/2-0002.json`] = JSON.stringify({ text: 'late' })
+  await clock.advance(700)
+  expect(w.fills).toEqual([])
+})
+
+test('the session ending turns hands-free off', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  mock.clock(on)
+  on('session.end', (_, e: any) => ({ sessionId: e.sessionId ?? 's1' }))
+  await start($)
+  await $.command.run({ command: 'listen', args: 'on' } as any)
+  await $.session.end({ reason: 'logout' } as any)
+  expect(w.runs).toContain('handsfree off')
+})
 
 async function start($: any) {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -110,7 +199,7 @@ test('/listen-panel opens the pane and shows the model', { options: OPTIONS }, a
   mock.clock(on)
   await start($)
 
-  const out = await $.command.run({ command: 'listen-panel' })
+  const out = await $.command.run({ command: 'listen-panel' } as any)
   expect(out.text).toBe('Voice Input pane opened.')
   expect(w.opened[w.opened.length - 1]).toEqual({ id: 'voice-input', title: 'Voice Input · draft' })
 
@@ -124,7 +213,7 @@ test('/listen in draft mode puts the transcript in the prompt box, not sent', { 
   const clock = mock.clock(on)
   await start($)
 
-  const out = await $.command.run({ command: 'listen' })
+  const out = await $.command.run({ command: 'listen' } as any)
   expect(out.text).toMatch(/^Listening/)
   await clock.advance(500)
 
@@ -138,7 +227,7 @@ test('a draft after typed words gets a separating space', { options: OPTIONS }, 
   const clock = mock.clock(on)
   await start($)
 
-  await $.command.run({ command: 'listen' })
+  await $.command.run({ command: 'listen' } as any)
   await clock.advance(500)
   expect(w.fills).toEqual([{ text: ' run the tests', mode: 'insert' }])
 })
@@ -148,7 +237,7 @@ test('/listen in send mode submits the transcript', { options: OPTIONS }, async 
   const clock = mock.clock(on)
   await start($)
 
-  await $.command.run({ command: 'listen' })
+  await $.command.run({ command: 'listen' } as any)
   await clock.advance(500)
 
   expect(w.submits).toEqual(['run the tests'])
@@ -161,11 +250,11 @@ test('/listen again while listening finishes the recording', { options: OPTIONS 
   const clock = mock.clock(on)
   await start($)
 
-  await $.command.run({ command: 'listen' })
+  await $.command.run({ command: 'listen' } as any)
   await clock.advance(500)
   expect(w.fills).toEqual([])
 
-  const out = await $.command.run({ command: 'listen' })
+  const out = await $.command.run({ command: 'listen' } as any)
   expect(out.text).toBe('Finishing the recording…')
   await clock.advance(500)
 
@@ -178,7 +267,7 @@ test('/listen hold records until stopped', { options: OPTIONS }, async ($, on) =
   const clock = mock.clock(on)
   await start($)
 
-  await $.command.run({ command: 'listen', args: 'hold' })
+  await $.command.run({ command: 'listen', args: 'hold' } as any)
   await clock.advance(500)
   expect(w.runs).toContain('listen --json --until stop')
 })
@@ -189,7 +278,7 @@ test('nothing heard leaves the prompt alone and says so', { options: OPTIONS }, 
   const clock = mock.clock(on)
   await start($)
 
-  await $.command.run({ command: 'listen' })
+  await $.command.run({ command: 'listen' } as any)
   await clock.advance(500)
   expect(w.fills).toEqual([])
 
@@ -215,7 +304,7 @@ test('a missing projectDir shows the red Set projectDir line', { options: { proj
   mock.clock(on)
   await start($)
 
-  await $.command.run({ command: 'listen-panel' })
+  await $.command.run({ command: 'listen-panel' } as any)
   const ui = await $.ui.mount(PANE)
   const line = await ui.find({ type: 'Text', text: /Set projectDir/ })
   expect(line?.props.color).toBe('red')

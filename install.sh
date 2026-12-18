@@ -7,9 +7,11 @@
 # no Claude Code settings: voice input in Claude Code is the plugin in
 # claude-code-plugin/ (see --with-plugin).
 #
-# Usage: install.sh [--model NAME] [--no-server] [--with-plugin] [-y|--yes]
+# Usage: install.sh [--model NAME] [--no-server] [--no-helper] [--with-plugin] [-y|--yes]
 #   --model NAME   the model to install and select (default base.en)
 #   --no-server    do not start the server now
+#   --no-helper    do not build the Swift capture helper (echo cancellation for
+#                  hands-free listening; built on macOS when swiftc is present)
 #   --with-plugin  add this repo as a Claude Code plugin marketplace and install
 #                  the whisper-voice-input plugin (needs the claude CLI)
 #   -y, --yes      never prompt; install missing Homebrew packages without asking
@@ -24,11 +26,12 @@ ok()   { echo -e "${GREEN}OK${NC} $*"; }
 warn() { echo -e "${YELLOW}!!${NC} $*"; }
 die()  { echo -e "${RED}ERROR${NC} $*" >&2; exit 1; }
 
-MODEL=""; START_SERVER=1; WITH_PLUGIN=0; ASSUME_YES=0
+MODEL=""; START_SERVER=1; WITH_PLUGIN=0; ASSUME_YES=0; BUILD_HELPER=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --model)       MODEL="${2:-}"; [ -n "$MODEL" ] || die "--model needs a name"; shift ;;
     --no-server)   START_SERVER=0 ;;
+    --no-helper)   BUILD_HELPER=0 ;;
     --with-plugin) WITH_PLUGIN=1 ;;
     -y|--yes)      ASSUME_YES=1 ;;
     -h|--help)     sed -n '2,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
@@ -105,6 +108,16 @@ else
   "$CLI" models install "$MODEL" || die "could not install $MODEL"
 fi
 ok "model $MODEL verified"
+
+# ------------------------------------------------------------------- helper --
+if [ "$BUILD_HELPER" = "1" ] && [ "$(uname)" = "Darwin" ]; then
+  if command -v swiftc >/dev/null 2>&1; then
+    "$CLI" build-helper && ok "capture helper built (echo cancellation for hands-free)" \
+      || warn "capture helper did not build; hands-free falls back to half duplex"
+  else
+    warn "swiftc not found (xcode-select --install); hands-free will run half duplex, without echo cancellation"
+  fi
+fi
 
 # ------------------------------------------------------------------- server --
 if [ "$START_SERVER" = "1" ]; then

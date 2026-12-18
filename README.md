@@ -24,7 +24,8 @@ reading a response aloud.
 - Logs (`/tmp/ll-stt.log`) record durations, sizes and error codes, never audio
   or words.
 - Recording starts only when you ask for it (`/listen`, `ll-stt listen`).
-  Nothing listens in the background.
+  Hands-free listening is an explicit on/off with a visible indicator, pauses
+  while the screen is locked, and ends at a time limit (see below).
 
 The only network use is the one-time model download from Hugging Face, pinned
 to one immutable revision and checked against a SHA-256.
@@ -61,6 +62,9 @@ Flags:
 
 - `--model NAME`: install and select another model (default `base.en`)
 - `--no-server`: do not start the server
+- `--no-helper`: do not build the Swift capture helper. It is built on macOS
+  when `swiftc` is present (Xcode Command Line Tools) and provides echo
+  cancellation for hands-free listening.
 - `--with-plugin`: also add this repo as a Claude Code plugin marketplace and
   install the plugin
 - `-y`, `--yes`: never prompt, and install missing Homebrew packages without
@@ -140,6 +144,8 @@ LLSTT_MODEL=small.en bin/ll-stt transcribe interview.wav
   as your prompt straight away. Draft is the default because speech
   recognition makes mistakes, and a wrong word in an instruction to an agent is
   worth catching first.
+- **`/listen on` / `/listen off`**: hands-free (below). While it is on, `/listen`
+  alone just reminds you to speak.
 - **`/listen-panel`**: the Voice Input pane. It shows model, language,
   recorder, server state and TTS lock, plus buttons for Listen, Listen until
   stopped, Stop and transcribe, Cancel and Mic test. It also has toggles for
@@ -163,6 +169,89 @@ set it, the pane shows a single red line saying so.
 
 In the pane, `l` starts listening, `h` starts push to talk, `s` stops and
 transcribes, `c` cancels and `t` runs the mic test.
+
+## Hands-free (full duplex)
+
+```bash
+bin/ll-stt build-helper        # once: the echo-cancelling capture helper (Swift, about 30 s)
+bin/ll-stt handsfree on        # background; /listen on in Claude Code
+bin/ll-stt handsfree status
+bin/ll-stt handsfree off       # /listen off
+bin/ll-stt handsfree run       # foreground in a terminal: prints each accepted utterance
+```
+
+Hands-free listens continuously, with no button to press. An energy VAD
+segments what you say into utterances: one starts after 250 ms of speech and
+ends after a 0.8 s pause (`LLSTT_HF_SILENCE_SECONDS`). Each utterance is
+transcribed locally and then gated:
+
+- **Wake word** (`LLSTT_WAKE=wake`, the default): only an utterance that
+  starts with "Claude" becomes a prompt, as in "Claude, run the tests" or
+  "Hey Claude: …". Matching ignores case and the punctuation after the name;
+  the wake word itself is removed and the rest is delivered. "Claude." on its
+  own opens a 10 s window in which the next utterance needs no wake word.
+  Configure the words with `LLSTT_WAKE_WORDS` (default `claude,claud`). The
+  transcriber is primed with the wake word so Whisper spells it consistently.
+- **Always** (`ll-stt wake always`): every utterance becomes a prompt.
+
+In Claude Code, an accepted utterance goes into the prompt box as a draft, or
+is submitted in `send` mode, exactly as with `/listen`.
+
+### Echo cancellation and barge-in
+
+`helpers/ll-stt-capture.swift` is a small capture program built locally with
+`swiftc`; no Xcode project is needed. It records through AVAudioEngine with
+macOS's voice-processing I/O (`setVoiceProcessingEnabled`), which is the echo
+canceller FaceTime uses, and streams 16 kHz mono PCM to the Python side. The
+canceller references everything the Mac plays, so Piper's speech through
+`afplay` is removed from the microphone signal. Other apps' audio is no longer
+ducked while it runs.
+
+With echo cancellation (**full duplex**):
+
+- Claude's speech is not transcribed. Measured on an Apple-silicon MacBook Pro
+  with its built-in speakers and microphone (`ll-stt aec-test --no-person`):
+  with cancellation, 0% of a Piper sentence's words reached the transcript
+  and the residual level was -51 to -57 dBFS; without it, 95% of the words
+  were transcribed, at -22.5 dBFS.
+- **Barge-in**: when you start speaking while Piper talks, `ll-stt` runs
+  Piper's own `ll-tts-voice.sh stop` (set `LLSTT_PIPER_DIR`; otherwise it
+  stops Piper's audio players). It then holds Piper's audio lock until you
+  finish, so the next response waits for you.
+
+Without it (the helper is not built, voice processing fails, or
+`LLSTT_AEC=off`) hands-free runs **half duplex**. The microphone is deaf
+while Piper speaks and for 0.4 s after, so Claude still is not transcribed,
+but you cannot interrupt it. `LLSTT_AEC=on` refuses to start without
+cancellation instead of falling back.
+
+Measure it on your own Mac: `bin/ll-stt aec-test` plays a Piper sentence and
+asks you to read a phrase while it plays. It then reports, with and without
+cancellation, how much of the TTS leaked into the transcript and the word
+error rate of what you said.
+
+### Privacy for an open microphone
+
+- On only when you turn it on. The Voice Input pane shows a red **HANDS-FREE
+  ON: microphone open** line, and the status line reads `mic: hands-free
+  listening`, for as long as it runs. macOS also shows its orange
+  microphone-in-use dot.
+- **Pauses with the microphone closed** while the screen is locked, and while
+  any file in `LLSTT_PAUSE_FILES` exists (for example an orchestrator's
+  "paused" flag). It resumes on its own when the condition clears.
+- A **hard maximum session** of `LLSTT_HF_MAX_MINUTES` (60) turns it off. The
+  Claude Code plugin also turns it off when the session ends.
+- Utterances are transcribed locally and never logged. One that fails the wake
+  word is discarded without being written anywhere. An accepted one sits in a
+  private (0700) inbox only until the plugin picks it up, and is deleted after
+  two minutes if nobody does.
+
+Latency, measured on the same Mac with base.en and the warm server: text is
+ready about 0.15 s after the utterance is segmented, which means about 0.95 s
+after you stop speaking, because the 0.8 s pause has to pass first. Idle CPU
+while listening: the helper with voice processing uses about 10% of one core
+and the Python side about 0.3%. Without echo cancellation the helper uses
+about 0.5%.
 
 ## Living with Piper TTS
 
@@ -226,6 +315,9 @@ of downloading, still hash-checked.
 bin/ll-stt               the CLI (sources the config, runs scripts/ll_stt.py)
 scripts/ll_stt.py        recording, silence detection, TTS lock, models, transcription
 scripts/stt_server.py    the OpenAI-compatible HTTP server
+scripts/handsfree.py     hands-free: segmentation, wake word, barge-in, pausing
+scripts/aec_test.py      echo-cancellation measurement
+helpers/ll-stt-capture.swift  capture with macOS voice processing (echo cancellation)
 models/manifest.json     pinned model revision and hashes
 claude-code-plugin/      the Claude Code plugin (/listen, Voice Input pane)
 install.sh, config.example.sh
