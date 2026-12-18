@@ -118,6 +118,16 @@ class Segmenter:
 _FILLER = r"(?:(?:hey|hi|ok|okay|oh|so|um|uh)\W+)?"
 
 
+def wake_prompt(words: list[str]) -> str:
+    """The Whisper prompt that helps it hear the wake word.
+
+    Whisper treats a prompt as text that came BEFORE the audio, so a bare "Claude," prompt made it leave the wake
+    word out of the transcript ("this is a test message."), and every hands-free utterance was then ignored
+    (2026-12-18). A complete sentence that names the assistant biases the spelling without being continued.
+    """
+    return f"The assistant's name is {words[0].strip().capitalize()}."
+
+
 def wake_gate(text: str, words: list[str], mode: str = "wake") -> tuple[bool, str]:
     """Return (accepted, text to deliver).
 
@@ -551,7 +561,7 @@ class HandsFree:
             if self.s.controls and len(pcm) / 2 / RATE <= self.s.control_prompt_seconds:
                 prompt = control_prompt(self.s)  # a short utterance may be a control word
             elif self.s.wake_mode == "wake" and self.s.wake_words:
-                prompt = self.s.wake_words[0].capitalize() + ","
+                prompt = wake_prompt(self.s.wake_words)
             else:
                 prompt = ""
             return ll_stt.transcribe_file(self.s, wav, prompt=prompt)

@@ -724,7 +724,7 @@ def test_short_utterances_get_the_control_prompt(settings, monkeypatch):
     hf._transcribe(pcm(1.0, SPEECH))
     hf._transcribe(pcm(3.0, SPEECH))
     assert seen[0] == "Claude, Hush. Shh. Shush. Quiet. Mute. Unmute."
-    assert seen[1] == "Claude,"
+    assert seen[1] == "The assistant's name is Claude."
 
 
 
@@ -773,3 +773,10 @@ def test_volume_word_during_tts_resumes_it(settings, player, tmp_path):
         speaker.kill()
     assert [e["action"] for e in events if e["event"] == "barge_in_end"] == ["resumed"]
     assert proc_state(tts.pid).startswith(("S", "R"))
+
+
+def test_the_wake_prompt_is_a_sentence_not_a_prefix_whisper_would_continue():
+    from handsfree import wake_prompt
+    p = wake_prompt(["claude", "claud"])
+    assert p == "The assistant's name is Claude."
+    assert not p.rstrip().endswith(",")  # a trailing "Claude," made Whisper drop the wake word
