@@ -257,9 +257,12 @@ words are not counted against the phrase, and words the person also said are
 not counted as leaked.
 
 `--barge-in` runs the real hands-free loop with barge-in `pause`. An
-announcement plays and you interrupt it twice. The first time you speak without
-the wake word, and the announcement should pause and then resume. The second
-time you say "Claude, …", and it should pause and then be discarded. The test
+announcement plays and you interrupt it three times:
+1. Speak without the wake word: the announcement should pause and then resume.
+2. Say "Claude, …": it should pause and then be discarded.
+3. With `LLSTT_PIPER_DIR` set, Piper's own `speak.sh` plays two queued
+   messages and you say "Hush" during the first: the first should stop and
+   the second still play. The test
 reports how soon after you started speaking the speech paused, what happened
 to it, and the WER of the prompt. With `--no-person` it checks that the
 announcement plays through without a false barge-in.
@@ -276,6 +279,29 @@ small.en brings no gain in that test and is about three times slower, so
 base.en stays the default. The synthetic test cannot show how the canceller
 treats a real voice during double talk; the live `aec-test` and `--barge-in`
 can.
+
+### Control words
+
+A short utterance that is *only* a control word acts on Piper and never
+reaches the prompt box. It needs no wake word, but "Claude, hush." works too,
+and so does a "please" before or after.
+
+| Say | Does |
+| --- | --- |
+| "Hush", "Shh", "Shush", "Quiet" | Stop only the message playing now; Piper's queue carries on |
+| "Mute" | Piper's own `mute` (persistent; also stops what is speaking) |
+| "Unmute" | Piper's `unmute`, then it says "Voice on" |
+
+Inside a sentence these are ordinary words: "mute the build log warnings" is
+a prompt. Spellings are matched loosely, so "Shh.", "Shhh!", "SSSH." and
+"S-H-H-H." are all one word. Utterances of 1.5 s or less are transcribed with
+the control words as a vocabulary prompt. In tests with synthesized voices,
+base.en wrote "Mute" as "NUT." and "Hush" as "Ash." without the prompt, and
+"Mute." and "Hush." with it. The cost is that a burst of noise may be heard as
+"Shh". At worst that ends the current message; it can never mute. The words
+are configurable (`LLSTT_CONTROL_HUSH`, `_MUTE`, `_UNMUTE`). `mute` and
+`unmute` need `LLSTT_PIPER_DIR`. The log records only `control: hush`, never
+the transcript.
 
 ### Privacy for an open microphone
 

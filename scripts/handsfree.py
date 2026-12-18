@@ -143,6 +143,58 @@ def wake_gate(text: str, words: list[str], mode: str = "wake") -> tuple[bool, st
     return True, rest
 
 
+# ------------------------------------------------------------- control words --
+
+def _collapse(word: str) -> str:
+    """Lowercase letters only, runs of a letter made one: Shhh, SSSH and S-H-H-H all become 'sh'."""
+    return re.sub(r"(.)\1+", r"\1", re.sub(r"[^a-z]", "", word.lower()))
+
+
+def control_word(text: str, s: Settings) -> str:
+    """'hush', 'mute' or 'unmute' when the WHOLE utterance is a control word, else ''.
+
+    Allowed around it: a leading wake word (after an optional "hey"/"ok"), and
+    "please" before or after. Anything more makes it an ordinary utterance, so
+    "mute the build log warnings" stays a prompt.
+    """
+    toks = [w for w in re.findall(r"[a-z]+", (text or "").lower().replace("-", ""))]
+    if toks and toks[0] in ("hey", "hi", "ok", "okay", "oh", "so"):
+        toks = toks[1:]
+    if toks and _collapse(toks[0]) in {_collapse(w) for w in s.wake_words}:
+        toks = toks[1:]
+    while toks and toks[0] == "please":
+        toks = toks[1:]
+    while toks and toks[-1] == "please":
+        toks.pop()
+    if not toks or len(toks) > 3:
+        return ""
+    for action, words in (("unmute", s.control_unmute), ("mute", s.control_mute), ("hush", s.control_hush)):
+        allowed = {_collapse(w) for w in words}
+        if all(_collapse(tok) in allowed for tok in toks) or _collapse("".join(toks)) in allowed:
+            return action
+    return ""
+
+
+def control_prompt(s: Settings) -> str:
+    """A transcription prompt that teaches Whisper the control words' spellings."""
+    words = [w.capitalize() for w in (s.control_hush[:4] + s.control_mute[:1] + s.control_unmute[:1])]
+    lead = f"{s.wake_words[0].capitalize()}, " if s.wake_words else ""
+    return lead + ". ".join(words) + "."
+
+
+def piper_cmd(s: Settings, *args: str, wait: bool = True) -> bool:
+    """Run Piper's bin/ll-tts-voice.sh; False when no Piper checkout is configured."""
+    script = Path(s.piper_dir).expanduser() / "bin" / "ll-tts-voice.sh" if s.piper_dir else None
+    if not script or not script.is_file():
+        return False
+    argv = ["bash", str(script), *args]
+    if wait:
+        subprocess.run(argv, capture_output=True, timeout=30)
+    else:
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+
 # ------------------------------------------------------------ pause checks --
 
 def screen_locked_poll(helper: str) -> bool:
@@ -391,17 +443,19 @@ class BargeIn:
             if len(self.pids) != before:
                 self._save()
 
-    def settle(self, prompt: bool, why: str) -> None:
+    def settle(self, prompt: bool, why: str, current_only: bool = False) -> None:
         with self._mutex:
-            self._settle(prompt, why)
+            self._settle(prompt, why, current_only)
 
-    def _settle(self, prompt: bool, why: str) -> None:
+    def _settle(self, prompt: bool, why: str, current_only: bool = False) -> None:
         if not self.active:
             return
         alive = [p for p in self.pids if ll_stt.pid_alive(p)]
         if prompt:
-            action = "discarded"
-            if self.s.piper_dir and (Path(self.s.piper_dir).expanduser() / "bin" / "ll-tts-voice.sh").is_file():
+            action = "dropped_current" if current_only else "discarded"
+            # A prompt ends Piper's whole reply (its stop clears the queue too); a hush
+            # ends only the message playing now, and the queue carries on.
+            if not current_only and self.s.piper_dir and (Path(self.s.piper_dir).expanduser() / "bin" / "ll-tts-voice.sh").is_file():
                 stop_tts(self.s)
             for pid in alive:  # a stopped process acts on SIGTERM only once continued
                 _signal(pid, signal.SIGTERM)
@@ -485,7 +539,12 @@ class HandsFree:
         with tempfile.TemporaryDirectory(prefix="ll-stt-hf-", dir=self.run_dir) as tmp:
             wav = Path(tmp) / "utterance.wav"
             ll_stt.write_wav(wav, pcm)
-            prompt = (self.s.wake_words[0].capitalize() + ",") if self.s.wake_mode == "wake" and self.s.wake_words else ""
+            if self.s.controls and len(pcm) / 2 / RATE <= self.s.control_prompt_seconds:
+                prompt = control_prompt(self.s)  # a short utterance may be a control word
+            elif self.s.wake_mode == "wake" and self.s.wake_words:
+                prompt = self.s.wake_words[0].capitalize() + ","
+            else:
+                prompt = ""
             return ll_stt.transcribe_file(self.s, wav, prompt=prompt)
 
     def worker(self) -> None:
@@ -515,6 +574,10 @@ class HandsFree:
         mode = self.s.wake_mode
         if mode == "wake" and self.clock() < self.followup_until:
             mode = "always"  # the wake word alone opened a follow-up window
+        action = control_word(text, self.s) if self.s.controls else ""
+        if action:
+            self.control(action, token)
+            return
         accepted, out = wake_gate(text, self.s.wake_words, mode)
         # The interruption this utterance caused: a prompt (wake word passed) discards
         # the paused speech, anything else lets it carry on.
@@ -534,6 +597,32 @@ class HandsFree:
         self.counts["accepted"] += 1
         self.deliver(out, latency_ms)
         self.emit({"event": "utterance", "text": out, "latency_ms": latency_ms})
+        self.write_state()
+
+    def control(self, action: str, token: int) -> None:
+        """A control word: act on Piper, never deliver it as a prompt."""
+        self.counts["controls"] = self.counts.get("controls", 0) + 1
+        ll_stt.log(self.s, f"control: {action}")  # the action only, never the transcript
+        ok = True
+        if action == "hush":
+            if token and self.barge.active and self.barge.token == token:
+                self.barge.settle(True, "hush", current_only=True)
+            else:
+                for pid in playing_players(self.s):  # not paused (barge-in off or stop): end what plays
+                    _signal(pid, signal.SIGTERM)
+        elif action == "mute":
+            ok = piper_cmd(self.s, "mute")  # Piper's mute also stops what is speaking
+            self._settle_for(token, True, "mute")
+        elif action == "unmute":
+            self._settle_for(token, False, "unmute")
+            ok = piper_cmd(self.s, "unmute")
+            if ok:
+                piper_cmd(self.s, "say", self.s.control_unmute_reply, wait=False)
+        if not ok:
+            self._settle_for(token, False, "control_unavailable")
+            self.emit({"event": "error", "code": "piper_dir_missing",
+                       "message": f"'{action}' needs LLSTT_PIPER_DIR (the claude-code-piper-tts checkout)"})
+        self.emit({"event": "control", "action": action, "ok": ok})
         self.write_state()
 
     # -- pause conditions

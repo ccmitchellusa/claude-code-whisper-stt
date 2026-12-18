@@ -74,6 +74,10 @@ def _num(name: str, default: float) -> float:
         return default
 
 
+def _words(name: str, default: str) -> list[str]:
+    return [w.strip() for w in _env(name, default).split(",") if w.strip()]
+
+
 def load_manifest() -> dict:
     with open(MANIFEST_PATH, encoding="utf-8") as fh:
         return json.load(fh)
@@ -123,6 +127,14 @@ class Settings:
         self.barge_in = {"true": "pause", "false": "off"}.get(_env("LLSTT_BARGE_IN", "pause"), _env("LLSTT_BARGE_IN", "pause"))
         if self.barge_in not in ("pause", "stop", "duck", "off"):
             self.barge_in = "pause"
+        # Control words: the whole utterance (wake word and "please" allowed) is one of these.
+        self.controls = _env("LLSTT_CONTROLS", "true") == "true"
+        self.control_hush = _words("LLSTT_CONTROL_HUSH", "hush,shh,shush,quiet,ssh,ush,shash")
+        self.control_mute = _words("LLSTT_CONTROL_MUTE", "mute")
+        self.control_unmute = _words("LLSTT_CONTROL_UNMUTE", "unmute")
+        self.control_unmute_reply = _env("LLSTT_CONTROL_UNMUTE_REPLY", "Voice on")
+        # Utterances up to this long are transcribed with the control words as a prompt.
+        self.control_prompt_seconds = _num("LLSTT_CONTROL_PROMPT_SECONDS", 1.5)
         self.barge_in_timeout = max(1.0, _num("LLSTT_BARGE_IN_TIMEOUT", 30))
         self.duck_level = int(min(100, max(0, _num("LLSTT_DUCK_LEVEL", 20))))
         self.piper_dir = _env("LLSTT_PIPER_DIR", "")

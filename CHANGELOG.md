@@ -21,6 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Barge-in safety: a hard resume timeout, resuming on every exit path, and
   recovery of players a killed session left paused.
 - `aec-test --barge-in`, `--synthetic`, `--models` and `--person-db`.
+- Control words in hands-free: "hush" (and "shh", "shush", "quiet") stops only
+  the current message, "mute" and "unmute" use Piper's mute. They count only as
+  the whole utterance; the word lists are configurable; short utterances get a
+  vocabulary prompt.
+- A third `aec-test --barge-in` round: "hush" over two queued Piper messages.
 
 #### Fixed
 

@@ -587,3 +587,136 @@ def test_player_starting_mid_utterance_is_paused_too(settings, player):
         speaker.kill()
     assert started["state"].startswith("T")
     assert proc_state(started["p"].pid).startswith(("S", "R"))
+
+
+# ------------------------------------------------------------ control words --
+
+@pytest.mark.parametrize("text,action", [
+    # What base.en wrote for these words (synthesized with Piper and macOS say).
+    ("Hush.", "hush"), ("Shh.", "hush"), ("S-H-H-H.", "hush"), ("SSSH.", "hush"), ("Shush.", "hush"),
+    ("Shash.", "hush"), ("Ush, please.", "hush"), ("Shh. Shush.", "hush"), ("Quiet.", "hush"),
+    ("Quiet, please.", "hush"), ("Hush, please.", "hush"), ("Please, quiet.", "hush"),
+    ("Claude, hush.", "hush"), ("Hey Claude, shh!", "hush"),
+    ("Mute.", "mute"), ("Claude. Mute.", "mute"), ("mute please", "mute"),
+    ("Unmute.", "unmute"), ("Un-mute.", "unmute"), ("un mute", "unmute"), ("Claude, unmute.", "unmute"),
+    # Inside a longer sentence they are ordinary words.
+    ("Mute the build log warnings.", ""), ("Claude, mute the build log warnings.", ""),
+    ("Please be quiet.", ""), ("Quite.", ""), ("Hush hush little baby, don't you cry.", ""),
+    ("", ""), ("Claude.", ""),
+])
+def test_control_word_exact_match(settings, text, action):
+    assert handsfree.control_word(text, settings) == action
+
+
+def test_control_words_are_configurable(settings):
+    settings.control_hush = ["stop talking", "enough"]
+    assert handsfree.control_word("Enough!", settings) == "hush"
+    assert handsfree.control_word("Stop talking.", settings) == "hush"
+    assert handsfree.control_word("Hush.", settings) == ""
+    settings.controls = False
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.6, SPEECH), (1.0, SIL)), ["Enough!"])
+    hf.run()
+    assert "control" not in kinds(events)
+
+
+def logging_piper(tmp_path, settings):
+    root = tmp_path / "piper"
+    (root / "bin").mkdir(parents=True)
+    log = tmp_path / "piper.log"
+    (root / "bin" / "ll-tts-voice.sh").write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n')
+    settings.piper_dir = str(root)
+    return log
+
+
+def piper_calls(log, wait_for=None):
+    import time
+    for _ in range(40):
+        lines = log.read_text().splitlines() if log.exists() else []
+        if wait_for is None or wait_for in lines:
+            return lines
+        time.sleep(0.05)
+    return lines
+
+
+def test_hush_stops_only_the_current_message(settings, player, tmp_path):
+    log = logging_piper(tmp_path, settings)
+    speaker = hold_tts(settings)
+    current = player()
+    try:
+        hf, events, _ = utterance_session(settings, ["Shh."])
+        delivered = []
+        hf.deliver = lambda text, ms: delivered.append(text)
+        hf.run()
+        current.wait(3)  # the paused message is ended...
+    finally:
+        speaker.kill()
+    assert piper_calls(log) == []  # ...without Piper's stop, so its queue carries on
+    assert [e["action"] for e in events if e["event"] == "barge_in_end"] == ["dropped_current"]
+    assert {"event": "control", "action": "hush", "ok": True} in events
+    assert delivered == [] and "utterance" not in kinds(events)  # never reaches the prompt
+
+
+def test_hush_with_barge_in_off_ends_what_plays(settings, player):
+    settings.barge_in = "off"
+    speaker = hold_tts(settings)
+    current = player()
+    try:
+        hf, events, _ = utterance_session(settings, ["Hush."])
+        hf.run()
+        current.wait(3)
+    finally:
+        speaker.kill()
+    assert {"event": "control", "action": "hush", "ok": True} in events
+
+
+def test_mute_runs_pipers_mute(settings, tmp_path):
+    log = logging_piper(tmp_path, settings)
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.6, SPEECH), (1.0, SIL)), ["Mute."])
+    delivered = []
+    hf.deliver = lambda text, ms: delivered.append(text)
+    hf.run()
+    assert piper_calls(log) == ["mute"]
+    assert delivered == []
+
+
+def test_unmute_unmutes_then_confirms(settings, tmp_path):
+    log = logging_piper(tmp_path, settings)
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.6, SPEECH), (1.0, SIL)), ["Claude, unmute."])
+    hf.run()
+    assert piper_calls(log, wait_for="say Voice on") == ["unmute", "say Voice on"]
+
+
+def test_a_sentence_with_a_control_word_is_a_prompt(settings, tmp_path):
+    log = logging_piper(tmp_path, settings)
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.8, SPEECH), (1.0, SIL)), ["Claude, mute the build log warnings."])
+    delivered = []
+    hf.deliver = lambda text, ms: delivered.append(text)
+    hf.run()
+    assert delivered == ["Mute the build log warnings."]
+    assert piper_calls(log) == [] and "control" not in kinds(events)
+
+
+def test_mute_without_piper_is_reported(settings):
+    settings.piper_dir = ""
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.6, SPEECH), (1.0, SIL)), ["Mute."])
+    hf.run()
+    assert {"event": "control", "action": "mute", "ok": False} in events
+    assert any(e["event"] == "error" and e["code"] == "piper_dir_missing" for e in events)
+
+
+def test_control_is_logged_without_the_transcript(settings, tmp_path):
+    logging_piper(tmp_path, settings)
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.6, SPEECH), (1.0, SIL)), ["Quiet, please."])
+    hf.run()
+    text = settings.log_path.read_text()
+    assert "control: hush" in text and "please" not in text.lower()
+
+
+def test_short_utterances_get_the_control_prompt(settings, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ll_stt, "transcribe_file", lambda s, wav, prompt="", **kw: seen.append(prompt) or {"text": ""})
+    hf, _, _ = session(settings, [], [])
+    hf._transcribe(pcm(1.0, SPEECH))
+    hf._transcribe(pcm(3.0, SPEECH))
+    assert seen[0] == "Claude, Hush. Shh. Shush. Quiet. Mute. Unmute."
+    assert seen[1] == "Claude,"

@@ -2,11 +2,14 @@
 
 A hands-free session runs with echo cancellation and barge-in 'pause'. A TTS
 announcement plays (afplay, registered the way Piper registers its player) and
-the person interrupts it, twice:
+the person interrupts it:
 
   1. without the wake word -> TTS should pause within a few hundred ms, then resume
   2. "Claude, <phrase>"    -> TTS should pause, then be discarded; the phrase is
                               scored against what was transcribed (WER)
+  3. "Hush."               -> with Piper's own speak.sh and two queued messages:
+                              the current one stops, the next one still plays
+                              (needs LLSTT_PIPER_DIR)
 
 With --no-person nobody speaks: TTS must play through with no barge-in (a false
 trigger check). Nothing is kept after the run.
@@ -66,6 +69,11 @@ def run(s: Settings, args, models: list[str]) -> int:
         wav = Path(tmp) / "announcement.wav"
         aec_test.synthesize(ANNOUNCEMENT, wav)
         plan = [("not_addressed", NOT_ADDRESSED, "resumed"), ("prompt", f"Claude, {PROMPT}", "discarded")]
+        speak = Path(s.piper_dir).expanduser() / "scripts" / "speak.sh" if s.piper_dir else None
+        if speak and speak.is_file():
+            plan.append(("hush", "Hush.", "dropped_current"))
+        elif not args.json:
+            print("(Skipping the 'hush' round: set LLSTT_PIPER_DIR to the claude-code-piper-tts checkout.)")
         if args.no_person:
             plan = [("nobody", "", "none")]
         for name, say, expect in plan:
@@ -74,8 +82,27 @@ def run(s: Settings, args, models: list[str]) -> int:
                                                  else "stay quiet; the announcement should play through"))
                 time.sleep(1.5)
             mark = len(events)
-            player = subprocess.Popen(["afplay", str(wav)])
-            Path(PID_FILE).write_text(f"{player.pid}\n")
+            second = None
+            if name == "hush":
+                # Piper's own queue: two messages, serial mode, the second waits for the first.
+                env = {**__import__("os").environ, "LLTTS_HOST": "aec-test-1", "LLTTS_MULTIPLEX": "serial"}
+                player = subprocess.Popen(["bash", str(speak)], stdin=subprocess.PIPE, env=env)
+                player.stdin.write(ANNOUNCEMENT.encode())
+                player.stdin.close()
+                # Queue the second only once the first is playing, or the shorter one,
+                # synthesized sooner, would take the speakers first.
+                first_pid = Path("/tmp/ll-tts-playing.aec-test-1.pid")
+                for _ in range(200):
+                    if ll_stt.pid_alive(ll_stt.read_pid(first_pid)):
+                        break
+                    time.sleep(0.05)
+                second = subprocess.Popen(["bash", str(speak)], stdin=subprocess.PIPE,
+                                          env={**env, "LLTTS_HOST": "aec-test-2"})
+                second.stdin.write(b"This is the next message, and it should still play.")
+                second.stdin.close()
+            else:
+                player = subprocess.Popen(["afplay", str(wav)])
+                Path(PID_FILE).write_text(f"{player.pid}\n")
             started = time.monotonic()
             result = {"round": name, "expected": expect}
             try:
@@ -105,18 +132,31 @@ def run(s: Settings, args, models: list[str]) -> int:
                 if utter:
                     result["wer"] = round(handsfree.wer(PROMPT, utter["text"]), 3)
                     result["text"] = utter["text"]
-                if expect == "resumed":
+                if expect == "dropped_current":
+                    result["control"] = next((e["action"] for e in new if e["event"] == "control"), None)
+                    try:
+                        player.wait(10)
+                        result["tts_stopped"] = True
+                    except subprocess.TimeoutExpired:
+                        result["tts_stopped"] = False
+                    t_next = time.monotonic()
+                    # The next message plays in full: speak.sh takes a few seconds and exits 0.
+                    result["next_played"] = second.wait(60) == 0 and time.monotonic() - t_next > 1.5
+                    result["ok"] = (result.get("action") == expect and result["control"] == "hush" and result["next_played"])
+                elif expect == "resumed":
                     result["resumed_and_finished"] = player.wait(60) == 0
                 elif expect == "discarded":
                     time.sleep(0.5)
                     result["tts_stopped"] = player.poll() is not None
                 else:
                     result["played_through"] = player.wait(60) == 0 and not barge
-                result["ok"] = (result.get("action") == expect) if expect != "none" else result["played_through"]
+                if "ok" not in result:
+                    result["ok"] = (result.get("action") == expect) if expect != "none" else result["played_through"]
             finally:
-                if player.poll() is None:
-                    subprocess.run(["kill", "-CONT", str(player.pid)])
-                    player.terminate()
+                for proc in (player, second):
+                    if proc is not None and proc.poll() is None:
+                        subprocess.run(["kill", "-CONT", str(proc.pid)])
+                        proc.terminate()
                 Path(PID_FILE).unlink(missing_ok=True)
             rounds.append(result)
             if not args.json:
@@ -126,6 +166,8 @@ def run(s: Settings, args, models: list[str]) -> int:
                                 f"({result['pause_after_detection_ms']} ms after detection)")
                 if "action" in result:
                     bits.append(f"{result['action']} after {result['held_ms']} ms")
+                if "next_played" in result:
+                    bits.append(f"control {result.get('control')}, next message {'played' if result['next_played'] else 'did NOT play'}")
                 if "wer" in result:
                     bits.append(f"WER {result['wer']:.0%} ('{result['text']}')")
                 print(f"  {'OK ' if result['ok'] else 'BAD'} " + ", ".join(bits))

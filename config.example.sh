@@ -69,6 +69,18 @@
 : "${LLSTT_BARGE_IN_TIMEOUT:=30}"; export LLSTT_BARGE_IN_TIMEOUT
 # duck: the volume while you speak, as a percentage of the current one.
 : "${LLSTT_DUCK_LEVEL:=20}"; export LLSTT_DUCK_LEVEL
+# Control words: an utterance that is ONLY one of these (an optional leading wake
+# word and "please" allowed) acts on Piper and never becomes a prompt; inside a
+# longer sentence they are ordinary words. Comma-separated; spellings are matched
+# loosely (Shh, Shhh, SSSH and S-H-H-H are one word).
+#   hush   - stop only the message playing now; Piper's queue carries on
+#   mute   - Piper's mute (persistent; also stops what is speaking)
+#   unmute - Piper's unmute, then it says LLSTT_CONTROL_UNMUTE_REPLY
+: "${LLSTT_CONTROLS:=true}"; export LLSTT_CONTROLS
+: "${LLSTT_CONTROL_HUSH:=hush,shh,shush,quiet,ssh,ush,shash}"; export LLSTT_CONTROL_HUSH
+: "${LLSTT_CONTROL_MUTE:=mute}"; export LLSTT_CONTROL_MUTE
+: "${LLSTT_CONTROL_UNMUTE:=unmute}"; export LLSTT_CONTROL_UNMUTE
+: "${LLSTT_CONTROL_UNMUTE_REPLY:=Voice on}"; export LLSTT_CONTROL_UNMUTE_REPLY
 # The claude-code-piper-tts checkout, so barge-in uses its own 'stop' command
 # (otherwise only its audio players are stopped).
 # export LLSTT_PIPER_DIR=$HOME/Code/claude-code-piper-tts
