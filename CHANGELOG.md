@@ -26,6 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the whole utterance; the word lists are configurable; short utterances get a
   vocabulary prompt.
 - A third `aec-test --barge-in` round: "hush" over two queued Piper messages.
+- Voice input settings appear as a section of the Piper TTS plugin's Voice pane
+  when that plugin is installed (`/listen-panel` opens it), with the standalone
+  Voice Input pane as the fallback. The pane title no longer shows the mode.
+  Hotkeys no longer clash with Piper's; `ll-stt barge` sets the barge-in mode.
 - Volume control words ("volume down", "quieter", "softer", "volume up",
   "louder") step Piper's own volume and confirm it aloud at the new level.
 

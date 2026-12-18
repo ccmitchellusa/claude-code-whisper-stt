@@ -33,6 +33,8 @@ export type SttStatus = {
   aec?: 'auto' | 'on' | 'off'
   wake?: 'wake' | 'always'
   wake_words?: string[]
+  barge_in?: 'pause' | 'duck' | 'stop' | 'off'
+  controls?: { hush?: string[]; mute?: string[]; unmute?: string[]; volume_down?: string[]; volume_up?: string[] } | null
   models: ModelInfo[]
 }
 

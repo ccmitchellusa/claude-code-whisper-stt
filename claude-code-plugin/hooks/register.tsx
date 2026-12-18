@@ -11,6 +11,9 @@ import type { HandsFreeState, ListenResult, SttStatus } from '../types'
 // the CLI writes (<data_dir>/run/inbox/*.json) and this plugin acknowledges (*.ack) once delivered.
 // /listen-panel opens the Voice Input pane: status, model, mic test, mode, hands-free, TTS policy, models.
 const PANE = 'voice-input'
+const SHARED_PANE = 'voice'
+const PIPER_PLUGIN = 'piper-voice'
+const PIPER_PANEL = 'voice-panel'
 const REFRESH_MS = 15000
 const SLOW = 600000
 
@@ -36,6 +39,7 @@ const REASONS: Record<string, string> = {
   stopped: 'turned off', exited: 'stopped unexpectedly',
 }
 let handsOn = false
+let openPiperPane = false
 let delivering = false
 
 async function projectDir($: any) {
@@ -92,7 +96,7 @@ async function refresh($: any) {
     if (s.handsfree?.on && !handsOn) handsOn = true
     if ((await read($, error)) === SET_PROJECT_DIR) await update($, error, () => '')
     const up = (await $.ui.panes()).some((p: any) => p.id === PANE)
-    if (up) await $.ui.open({ id: PANE, title: `Voice Input · ${s.mode}` })
+    if (up) await $.ui.open({ id: PANE, title: 'Voice Input' })
   } catch (err) {
     await update($, error, () => String(err).slice(0, 200))
   }
@@ -274,6 +278,136 @@ async function toggle($: any, until?: string) {
   return until === 'stop' ? 'Listening until /listen again (or the time limit).' : 'Listening… pause to finish, or /listen again.'
 }
 
+// The Voice input section: the whole standalone pane, or a section appended to Piper's Voice pane.
+async function voiceSection($: any, e: any) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const s = await read($, status)
+  const err = await read($, error)
+  const busy = await read($, phase)
+  const msg = await read($, note)
+  const heard = await read($, last)
+  const hs = await read($, hands)
+
+  if (!s) {
+    return (
+      <Box flexDirection="column">
+        {err === '' && <Text dimColor>Loading voice input status…</Text>}
+        {err !== '' && <Text color="red">{err}</Text>}
+      </Box>
+    )
+  }
+
+  const choice = (key: string, label: string, isOn: boolean, args: string[]) => (
+    <Button plain key={key} onPress={() => { void act($, 'working…', args) }}>
+      <Text bold={isOn} color={isOn ? 'green' : undefined}>[{isOn ? '●' : ' '}] {label}</Text>
+    </Button>
+  )
+  const listening = busy === 'listening'
+  const problems = [
+    !s.whisper_cli && 'whisper-cli not found (brew install whisper-cpp)',
+    s.recorder === 'none' && 'no recorder (brew install ffmpeg)',
+    !s.model_installed && `model ${s.model} not installed`,
+  ].filter(Boolean) as string[]
+
+  const hfOn = Boolean(hs?.on)
+  const until = hs?.ends_at ? new Date(hs.ends_at * 1000).toTimeString().slice(0, 5) : ''
+  const indicator = !hfOn
+    ? <Text dimColor>○ hands-free off</Text>
+    : hs?.state === 'paused'
+      ? <Text bold color="yellow">❚❚ HANDS-FREE PAUSED: {REASONS[hs?.reason ?? ''] ?? hs?.reason} (resumes by itself; off at {until})</Text>
+      : <Text bold color="red">● HANDS-FREE ON: microphone open · {hs?.duplex === 'full' ? 'echo-cancelled, barge-in on' : 'half duplex (muted while TTS speaks)'} · {hs?.wake === 'always' ? 'every utterance' : `wake word "${hs?.wake_words?.[0] ?? 'claude'}"`} · off at {until} · {hs?.accepted ?? 0}/{hs?.utterances ?? 0} accepted</Text>
+
+  return (
+    <Box flexDirection="column">
+      {indicator}
+      <Text>
+        model {s.model} · {s.language} · recorder {s.recorder} · server{' '}
+        <Text color={s.server === 'up' ? 'green' : 'yellow'}>{s.server}</Text>
+        {s.server_backend ? ` (${s.server_backend})` : ''} · TTS lock {s.tts_lock.held ? `held by ${s.tts_lock.host || '?'}` : 'free'}
+      </Text>
+      {problems.map(p => <Text color="red">{p}</Text>)}
+      {busy !== '' && <Text color="cyan">{listening ? '● listening… pause to finish' : busy}</Text>}
+      {err !== '' && <Text color="red">{err}</Text>}
+      {err === '' && busy === '' && msg !== '' && <Text dimColor>{msg}</Text>}
+
+      <Box flexDirection="row" gap={2}>
+        <Button plain key="handsfree" hotkey="f" onPress={() => { void handsFree($, !hfOn) }}>
+          <Text bold color={hfOn ? 'red' : undefined}>{hfOn ? 'Hands-free off' : 'Hands-free on'}</Text>
+        </Button>
+        {!listening && !hfOn && (
+          <Button plain key="listen" hotkey="l" onPress={() => { void toggle($) }}><Text bold>Listen</Text></Button>
+        )}
+        {!listening && !hfOn && (
+          <Button plain key="hold" hotkey="h" onPress={() => { void toggle($, 'stop') }}><Text bold>Listen until stopped</Text></Button>
+        )}
+        {listening && (
+          <Button plain key="finish" hotkey="x" onPress={() => { void run($, ['stop']) }}><Text bold>Stop and transcribe</Text></Button>
+        )}
+        {listening && (
+          <Button plain key="cancel" hotkey="c" onPress={() => { void run($, ['cancel']) }}><Text bold>Cancel</Text></Button>
+        )}
+        {!listening && (
+          <Button plain key="mic" hotkey="k" onPress={() => { void micTest($) }}><Text>Mic test</Text></Button>
+        )}
+        <Button plain key="stt:refresh" onPress={() => { void refresh($) }}><Text>refresh</Text></Button>
+      </Box>
+
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>mode</Text>
+        {choice('mode:draft', 'draft (review first)', s.mode === 'draft', ['mode', 'draft'])}
+        {choice('mode:send', 'send immediately', s.mode === 'send', ['mode', 'send'])}
+      </Box>
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>hands-free input</Text>
+        {choice('wake:wake', `wake word (${(s.wake_words ?? ['claude']).join(', ')})`, s.wake !== 'always', ['wake', 'wake'])}
+        {choice('wake:always', 'every utterance', s.wake === 'always', ['wake', 'always'])}
+        <Text dimColor>· echo cancellation {s.capture_helper ? (s.aec === 'off' ? 'off' : 'available') : 'not built (ll-stt build-helper)'}</Text>
+      </Box>
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>barge-in</Text>
+        {(['pause', 'duck', 'stop', 'off'] as const).map(m => choice(`barge:${m}`, m, (s.barge_in ?? 'pause') === m, ['barge', m]))}
+      </Box>
+      {s.controls && (
+        <Text dimColor>
+          control words (say only the word): {(s.controls.hush ?? []).slice(0, 4).join('/')} → stop this message · {(s.controls.mute ?? []).join('/')} · {(s.controls.unmute ?? []).join('/')} · {(s.controls.volume_down ?? []).slice(0, 2).join('/')} · {(s.controls.volume_up ?? []).slice(0, 2).join('/')}
+        </Text>
+      )}
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>ends on</Text>
+        {choice('until:silence', `pause (${s.silence_seconds}s)`, s.listen_until === 'silence', ['until', 'silence'])}
+        {choice('until:stop', 'stop only', s.listen_until === 'stop', ['until', 'stop'])}
+        <Text dimColor>· max {s.max_seconds}s</Text>
+      </Box>
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>TTS while listening</Text>
+        {(['stop', 'wait', 'ignore'] as const).map(p => choice(`tts:${p}`, p, s.tts_policy === p, ['tts', p]))}
+      </Box>
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>server</Text>
+        <Button plain key="server" onPress={() => { void act($, s.server === 'up' ? 'stopping server…' : 'starting server…', ['serve', s.server === 'up' ? 'stop' : 'start'], 60000) }}>
+          <Text bold>{s.server === 'up' ? 'Stop' : 'Start'}</Text>
+        </Button>
+        <Text dimColor>{s.endpoint}</Text>
+      </Box>
+      {heard !== '' && <Text dimColor>last: {heard.slice(0, 200)}</Text>}
+
+      <Text bold>Models</Text>
+      {s.models.map(m => (
+        <Box flexDirection="row" gap={2}>
+          <Text bold={m.active} color={m.active ? 'green' : undefined}>
+            {m.active ? '●' : m.installed ? '○' : ' '} {m.name.padEnd(9)} {String(m.mb).padStart(4)} MB {m.english_only ? 'English' : 'multilingual'}
+          </Text>
+          {!m.active && (
+            <Button plain key={`use:${m.name}`} onPress={() => { void act($, `switching to ${m.name}…`, ['models', 'use', m.name], SLOW) }}>
+              <Text>{m.installed ? 'Use' : 'Install and use'}</Text>
+            </Button>
+          )}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
 export const register: Register = (on, options) => {
   opts = (options ?? {}) as Options
 
@@ -296,6 +430,11 @@ export const register: Register = (on, options) => {
       void listenJob($, until || undefined)
     })
     $.clock.every(300, () => pumpHands($))
+    $.clock.every(PUMP_MS, () => {
+      if (!openPiperPane) return
+      openPiperPane = false
+      void $.command.run({ command: PIPER_PANEL, args: '' } as any).catch(() => undefined)
+    })
     return started
   })
 
@@ -328,127 +467,40 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'listen-panel' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'Voice Input' })
     await refresh($)
+    // With the Piper TTS plugin, voice input lives in its Voice pane; open that one.
+    let piper = false
+    try {
+      piper = (await $.command.list()).some((c: any) => c.name === PIPER_PANEL)
+    } catch {
+      piper = false
+    }
+    if (piper) {
+      // A command.run hook may not run another command (it would wait on itself); the session clock opens it.
+      openPiperPane = true
+      return { text: 'Opening the Voice pane (voice input is under the voice settings).' }
+    }
+    await $.ui.open({ id: PANE, title: 'Voice Input' })
     return { text: 'Voice Input pane opened.' }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
-    const s = await read($, status)
-    const err = await read($, error)
-    const busy = await read($, phase)
-    const msg = await read($, note)
-    const heard = await read($, last)
-    const hs = await read($, hands)
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => voiceSection($, e))
 
-    if (!s) {
-      return (
-        <Box flexDirection="column">
-          {err === '' && <Text dimColor>Loading voice input status…</Text>}
-          {err !== '' && <Text color="red">{err}</Text>}
-        </Box>
-      )
-    }
-
-    const choice = (key: string, label: string, isOn: boolean, args: string[]) => (
-      <Button plain key={key} onPress={() => { void act($, 'working…', args) }}>
-        <Text bold={isOn} color={isOn ? 'green' : undefined}>[{isOn ? '●' : ' '}] {label}</Text>
-      </Button>
-    )
-    const listening = busy === 'listening'
-    const problems = [
-      !s.whisper_cli && 'whisper-cli not found (brew install whisper-cpp)',
-      s.recorder === 'none' && 'no recorder (brew install ffmpeg)',
-      !s.model_installed && `model ${s.model} not installed`,
-    ].filter(Boolean) as string[]
-
-    const hfOn = Boolean(hs?.on)
-    const until = hs?.ends_at ? new Date(hs.ends_at * 1000).toTimeString().slice(0, 5) : ''
-    const indicator = !hfOn
-      ? <Text dimColor>○ hands-free off</Text>
-      : hs?.state === 'paused'
-        ? <Text bold color="yellow">❚❚ HANDS-FREE PAUSED: {REASONS[hs?.reason ?? ''] ?? hs?.reason} (resumes by itself; off at {until})</Text>
-        : <Text bold color="red">● HANDS-FREE ON: microphone open · {hs?.duplex === 'full' ? 'echo-cancelled, barge-in on' : 'half duplex (muted while TTS speaks)'} · {hs?.wake === 'always' ? 'every utterance' : `wake word "${hs?.wake_words?.[0] ?? 'claude'}"`} · off at {until} · {hs?.accepted ?? 0}/{hs?.utterances ?? 0} accepted</Text>
-
+  // With the Piper TTS plugin, its Voice pane (id 'voice') shows these settings too, under its own: whatever
+  // renders beneath this hook (Piper's tree) comes first. Piper's hook calls next as well, so the order of the
+  // two plugins does not matter.
+  // The matcher hears every plugin's 'voice' pane ('*'); anyone's but Piper's passes through untouched.
+  on('ui.render', { component: 'Pane', requestId: SHARED_PANE, plugin: '*' }, async ($, e, next) => {
+    const owner = (e as any).plugin
+    if (owner && owner !== PIPER_PLUGIN) return next(e)
+    const base = await next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const section = await voiceSection($, e)
     return (
       <Box flexDirection="column">
-        {indicator}
-        <Text>
-          model {s.model} · {s.language} · recorder {s.recorder} · server{' '}
-          <Text color={s.server === 'up' ? 'green' : 'yellow'}>{s.server}</Text>
-          {s.server_backend ? ` (${s.server_backend})` : ''} · TTS lock {s.tts_lock.held ? `held by ${s.tts_lock.host || '?'}` : 'free'}
-        </Text>
-        {problems.map(p => <Text color="red">{p}</Text>)}
-        {busy !== '' && <Text color="cyan">{listening ? '● listening… pause to finish' : busy}</Text>}
-        {err !== '' && <Text color="red">{err}</Text>}
-        {err === '' && busy === '' && msg !== '' && <Text dimColor>{msg}</Text>}
-
-        <Box flexDirection="row" gap={2}>
-          <Button plain key="handsfree" hotkey="f" onPress={() => { void handsFree($, !hfOn) }}>
-            <Text bold color={hfOn ? 'red' : undefined}>{hfOn ? 'Hands-free off' : 'Hands-free on'}</Text>
-          </Button>
-          {!listening && !hfOn && (
-            <Button plain key="listen" hotkey="l" onPress={() => { void toggle($) }}><Text bold>Listen</Text></Button>
-          )}
-          {!listening && !hfOn && (
-            <Button plain key="hold" hotkey="h" onPress={() => { void toggle($, 'stop') }}><Text bold>Listen until stopped</Text></Button>
-          )}
-          {listening && (
-            <Button plain key="finish" hotkey="s" onPress={() => { void run($, ['stop']) }}><Text bold>Stop and transcribe</Text></Button>
-          )}
-          {listening && (
-            <Button plain key="cancel" hotkey="c" onPress={() => { void run($, ['cancel']) }}><Text bold>Cancel</Text></Button>
-          )}
-          {!listening && (
-            <Button plain key="mic" hotkey="t" onPress={() => { void micTest($) }}><Text>Mic test</Text></Button>
-          )}
-          <Button plain key="refresh" hotkey="r" onPress={() => { void refresh($) }}><Text>refresh</Text></Button>
-        </Box>
-
-        <Box flexDirection="row" gap={1}>
-          <Text dimColor>mode</Text>
-          {choice('mode:draft', 'draft (review first)', s.mode === 'draft', ['mode', 'draft'])}
-          {choice('mode:send', 'send immediately', s.mode === 'send', ['mode', 'send'])}
-        </Box>
-        <Box flexDirection="row" gap={1}>
-          <Text dimColor>hands-free input</Text>
-          {choice('wake:wake', `wake word (${(s.wake_words ?? ['claude']).join(', ')})`, s.wake !== 'always', ['wake', 'wake'])}
-          {choice('wake:always', 'every utterance', s.wake === 'always', ['wake', 'always'])}
-          <Text dimColor>· echo cancellation {s.capture_helper ? (s.aec === 'off' ? 'off' : 'available') : 'not built (ll-stt build-helper)'}</Text>
-        </Box>
-        <Box flexDirection="row" gap={1}>
-          <Text dimColor>ends on</Text>
-          {choice('until:silence', `pause (${s.silence_seconds}s)`, s.listen_until === 'silence', ['until', 'silence'])}
-          {choice('until:stop', 'stop only', s.listen_until === 'stop', ['until', 'stop'])}
-          <Text dimColor>· max {s.max_seconds}s</Text>
-        </Box>
-        <Box flexDirection="row" gap={1}>
-          <Text dimColor>TTS while listening</Text>
-          {(['stop', 'wait', 'ignore'] as const).map(p => choice(`tts:${p}`, p, s.tts_policy === p, ['tts', p]))}
-        </Box>
-        <Box flexDirection="row" gap={1}>
-          <Text dimColor>server</Text>
-          <Button plain key="server" onPress={() => { void act($, s.server === 'up' ? 'stopping server…' : 'starting server…', ['serve', s.server === 'up' ? 'stop' : 'start'], 60000) }}>
-            <Text bold>{s.server === 'up' ? 'Stop' : 'Start'}</Text>
-          </Button>
-          <Text dimColor>{s.endpoint}</Text>
-        </Box>
-        {heard !== '' && <Text dimColor>last: {heard.slice(0, 200)}</Text>}
-
-        <Text bold>Models</Text>
-        {s.models.map(m => (
-          <Box flexDirection="row" gap={2}>
-            <Text bold={m.active} color={m.active ? 'green' : undefined}>
-              {m.active ? '●' : m.installed ? '○' : ' '} {m.name.padEnd(9)} {String(m.mb).padStart(4)} MB {m.english_only ? 'English' : 'multilingual'}
-            </Text>
-            {!m.active && (
-              <Button plain key={`use:${m.name}`} onPress={() => { void act($, `switching to ${m.name}…`, ['models', 'use', m.name], SLOW) }}>
-                <Text>{m.installed ? 'Use' : 'Install and use'}</Text>
-              </Button>
-            )}
-          </Box>
-        ))}
+        {base}
+        <Text bold>Voice input</Text>
+        {section}
       </Box>
     )
   })

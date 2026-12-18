@@ -39,6 +39,8 @@ const STATUS: SttStatus = {
   listening: false,
   tts_policy: 'stop',
   tts_lock: { held: false, host: '' },
+  barge_in: 'pause',
+  controls: { hush: ['hush', 'shh', 'shush', 'quiet'], mute: ['mute'], unmute: ['unmute'], volume_down: ['volume down', 'quieter'], volume_up: ['volume up', 'louder'] },
   config: '/home/me/.config/ll-stt/config.sh',
   data_dir: '/home/me/.local/share/ll-stt',
   models: [
@@ -50,7 +52,7 @@ const STATUS: SttStatus = {
 type Result = { exitCode: number; stdout: string; stderr: string }
 
 // The engine beneath the plugin: nothing runs for real, every process and prompt call is answered here.
-function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text: string; cursor: number } } = {}) {
+function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text: string; cursor: number }; piper?: boolean } = {}) {
   const runs: string[] = []
   const fills: { text: string; mode?: string }[] = []
   const submits: string[] = []
@@ -88,6 +90,12 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
   })
   on('process.hookEnv', () => ({ value: {} }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
+  const piperRuns: string[] = []
+  on('command.list', () => ({ value: (opts.piper ? [{ name: 'voice-panel', description: 'Voice', source: 'plugin' }] : []) as any }))
+  on('command.run', { command: 'voice-panel' } as any, (_, e: any) => {
+    piperRuns.push(e.command)
+    return { text: 'Voice pane opened.' } as any
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.status', (_, e: any) => {
     statuses.push(e.text)
@@ -122,7 +130,7 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
     submits.push(e.text)
     return { text: e.text }
   })
-  return { runs, fills, submits, opened, held, files, writes, statuses }
+  return { runs, fills, submits, opened, held, files, writes, statuses, piperRuns }
 }
 
 const OPTIONS = { projectDir: PROJECT }
@@ -201,7 +209,9 @@ test('/listen-panel opens the pane and shows the model', { options: OPTIONS }, a
 
   const out = await $.command.run({ command: 'listen-panel' } as any)
   expect(out.text).toBe('Voice Input pane opened.')
-  expect(w.opened[w.opened.length - 1]).toEqual({ id: 'voice-input', title: 'Voice Input · draft' })
+  // No mode (or anything else that changes) in the tab title.
+  expect(w.opened.every(o => o.title === 'Voice Input')).toBe(true)
+  expect(w.piperRuns).toEqual([])
 
   const ui = await $.ui.mount(PANE)
   expect((await ui.find({ type: 'Text', text: /model base\.en/ }))?.text).toContain('server up')
@@ -309,5 +319,73 @@ test('a missing projectDir shows the red Set projectDir line', { options: { proj
   const line = await ui.find({ type: 'Text', text: /Set projectDir/ })
   expect(line?.props.color).toBe('red')
   expect(w.runs).toEqual([])
+  await ui.unmount()
+})
+
+
+const PIPER_PANE = { ...PANE, plugin: 'piper-voice', requestId: 'voice', props: { ...PANE.props, title: 'Voice' } } as const
+
+test('with the Piper plugin, /listen-panel opens its Voice pane', { options: OPTIONS }, async ($, on) => {
+  const w = world(on, { piper: true })
+  const clock = mock.clock(on)
+  await start($)
+
+  const out = await $.command.run({ command: 'listen-panel' } as any)
+  expect(out.text).toMatch(/^Opening the Voice pane/)
+  await clock.advance(400)
+  expect(w.piperRuns).toEqual(['voice-panel'])
+  expect(w.opened.filter(o => o.id === 'voice-input')).toEqual([])
+})
+
+test("voice input is appended under Piper's own Voice pane", { options: OPTIONS }, async ($, on) => {
+  const w = world(on, { piper: true })
+  mock.clock(on)
+  // Beneath this plugin, a stand-in for the Piper plugin's drawing of its pane.
+  on('ui.render', { component: 'Pane', requestId: 'voice', plugin: '*' } as any, ($, e: any) => {
+    const { Text } = $.ui.resolve(e) as any
+    return <Text>Piper voice settings</Text>
+  })
+  await start($)
+
+  const ui = await $.ui.mount(PIPER_PANE as any)
+  const texts = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
+  const piperAt = texts.indexOf('Piper voice settings')
+  const ours = texts.indexOf('Voice input')
+  expect(piperAt).toBeGreaterThanOrEqual(0)
+  expect(ours).toBeGreaterThan(piperAt) // Piper's settings first, ours after
+  expect(texts.some((x: string) => /model base\.en/.test(x))).toBe(true)
+  expect(texts.some((x: string) => /control words/.test(x))).toBe(true)
+  // Our buttons work from inside Piper's pane.
+  await ui.press({ key: 'barge:duck', plugin: 'whisper-voice-input' } as any)
+  expect(w.runs).toContain('barge duck')
+  await ui.unmount()
+})
+
+test("the HANDS-FREE ON line shows in Piper's Voice pane too", { options: OPTIONS }, async ($, on) => {
+  const w = world(on, { piper: true })
+  const clock = mock.clock(on)
+  on('ui.render', { component: 'Pane', requestId: 'voice', plugin: '*' } as any, ($, e: any) => {
+    const { Text } = $.ui.resolve(e) as any
+    return <Text>Piper voice settings</Text>
+  })
+  await start($)
+  await $.command.run({ command: 'listen', args: 'on' } as any)
+  await clock.advance(400)
+  const ui = await $.ui.mount(PIPER_PANE as any)
+  expect((await ui.find({ type: 'Text', text: /HANDS-FREE ON/ }))?.props.color).toBe('red')
+  await ui.unmount()
+  expect(w.runs).toContain('handsfree on --json')
+})
+
+test('without the Piper plugin, the standalone pane carries everything', { options: OPTIONS }, async ($, on) => {
+  world(on, { piper: false })
+  mock.clock(on)
+  await start($)
+  const out = await $.command.run({ command: 'listen-panel' } as any)
+  expect(out.text).toBe('Voice Input pane opened.')
+  const ui = await $.ui.mount(PANE)
+  const texts = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
+  expect(texts.includes('Voice input')).toBe(false) // no section heading when it is the whole pane
+  expect(texts.some((x: string) => /control words/.test(x))).toBe(true)
   await ui.unmount()
 })

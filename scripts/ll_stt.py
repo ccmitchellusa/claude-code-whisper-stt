@@ -917,6 +917,9 @@ def status(s: Settings) -> dict:
         "aec": s.aec,
         "wake": s.wake_mode,
         "wake_words": s.wake_words,
+        "barge_in": s.barge_in,
+        "controls": ({"hush": s.control_hush, "mute": s.control_mute, "unmute": s.control_unmute,
+                      "volume_down": s.control_volume_down, "volume_up": s.control_volume_up} if s.controls else None),
         "models": models,
     }
 
@@ -1098,7 +1101,8 @@ def choice(s: Settings, name: str, allowed: tuple[str, ...], value: str | None, 
         return 0
     if value not in allowed:
         raise SttError("usage", f"expected one of: {', '.join(allowed)}", EXIT_USAGE)
-    config_set(s, {"mode": "LLSTT_MODE", "tts": "LLSTT_TTS_POLICY", "until": "LLSTT_LISTEN_UNTIL", "wake": "LLSTT_WAKE"}[name], value)
+    config_set(s, {"mode": "LLSTT_MODE", "tts": "LLSTT_TTS_POLICY", "until": "LLSTT_LISTEN_UNTIL", "wake": "LLSTT_WAKE",
+                   "barge": "LLSTT_BARGE_IN"}[name], value)
     print(json.dumps({name: value}) if as_json else f"{name}: {value}")
     return 0
 
@@ -1145,6 +1149,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("handsfree", help="hands-free listening: on, off, status, or run in the foreground")
     p.add_argument("action", nargs="?", choices=["on", "off", "status", "run"])
+    p.add_argument("--json", action="store_true", dest="json_sub")
+
+    p = sub.add_parser("barge", help="speaking over TTS: pause (default), duck, stop or off")
+    p.add_argument("value", nargs="?")
     p.add_argument("--json", action="store_true", dest="json_sub")
 
     p = sub.add_parser("wake", help="hands-free input gate: wake (needs the wake word) or always")
@@ -1212,6 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
             return choice(s, "until", LISTEN_UNTIL, args.value, s.listen_until, args.json)
         if args.command == "handsfree":
             return cmd_handsfree(s, args)
+        if args.command == "barge":
+            return choice(s, "barge", ("pause", "duck", "stop", "off"), args.value, s.barge_in, args.json)
         if args.command == "wake":
             return choice(s, "wake", ("wake", "always"), args.value, s.wake_mode, args.json)
         if args.command == "build-helper":
