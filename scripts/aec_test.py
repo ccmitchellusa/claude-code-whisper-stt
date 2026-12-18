@@ -92,16 +92,58 @@ def capture_while_playing(s: Settings, aec: bool, wav: Path, seconds: float, out
     return state["aec"], db
 
 
-def _without(text: str, echo: str) -> str:
-    """The transcript minus words that only the echo sentence contains, so person WER
-    counts the person's phrase alone (echo leakage is reported separately)."""
-    echo_only = set(handsfree.words_of(echo))
-    return " ".join(w for w in handsfree.words_of(text) if w not in echo_only)
+def _models(s: Settings, args) -> list[str]:
+    names = [m.strip() for m in (args.models or s.model).split(",") if m.strip()]
+    for name in names:
+        ll_stt.require_model(s, name)
+    return names
+
+
+def _score(s: Settings, rec: Path, models: list[str], phrase: str | None) -> dict:
+    out = {}
+    for model in models:
+        text = ll_stt.transcribe_file(s, rec, model=model)["text"] if ll_stt.wav_info(rec) else ""
+        row = {"echo_leak": round(handsfree.leaked(ECHO, text, phrase or ""), 3)}
+        if phrase:
+            row["person_wer"] = round(handsfree.wer(phrase, text, frozenset(handsfree.words_of(ECHO))), 3)
+            row["text"] = text
+        out[model] = row
+    return out
+
+
+def _say(text: str, out: Path) -> None:
+    aiff = out.with_suffix(".aiff")
+    subprocess.run(["say", "-v", "Samantha", "-o", str(aiff), text], check=True)
+    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(out)], check=True)
+
+
+def _mix(base: Path, person: Path, out: Path, person_db: float, at: float = 1.0) -> None:
+    """The real recording plus a clean person's voice at person_db RMS (dBFS), from `at` seconds."""
+    import array
+    import math
+    import wave
+    with wave.open(str(base)) as w:
+        a = array.array("h", w.readframes(w.getnframes()))
+    with wave.open(str(person)) as w:
+        p = array.array("h", w.readframes(w.getnframes()))
+    rms = math.sqrt(sum(x * x for x in p) / max(1, len(p))) or 1.0
+    gain = (32768 * 10 ** (person_db / 20)) / rms
+    start = int(at * 16000)
+    for i, x in enumerate(p):
+        j = start + i
+        if j >= len(a):
+            break
+        a[j] = max(-32768, min(32767, int(a[j] + x * gain)))
+    ll_stt.write_wav(out, a.tobytes())
 
 
 def run(s: Settings, args) -> int:
     if not Path(s.capture_helper).is_file():
         raise SttError("helper_missing", "build the capture helper first: ll-stt build-helper")
+    if getattr(args, "barge_in", False):
+        import barge_in_test  # noqa: PLC0415
+        return barge_in_test.run(s, args, _models(s, args))
+    models = _models(s, args)
     results = []
     with tempfile.TemporaryDirectory(prefix="ll-stt-aec-") as tmp:
         echo = Path(tmp) / "echo.wav"
@@ -109,23 +151,32 @@ def run(s: Settings, args) -> int:
         seconds = ll_stt.wav_info(echo)[3]
         for rnd in range(args.rounds):
             phrase = PHRASES[rnd % len(PHRASES)]
+            person = None
+            if args.synthetic:
+                person = Path(tmp) / f"person-{rnd}.wav"
+                _say(phrase, person)
             for aec in (True, False):
-                if not args.no_person and not args.json:
+                live_person = not args.no_person and not args.synthetic
+                if live_person and not args.json:
                     print(f"\nRound {rnd + 1}, AEC {'on' if aec else 'off'}: when the voice starts, read aloud:\n    {phrase}")
                     time.sleep(1.0)
                 rec = Path(tmp) / f"rec-{rnd}-{aec}.wav"
                 active, level = capture_while_playing(s, aec, echo, seconds, rec)
-                text = ll_stt.transcribe_file(s, rec)["text"] if ll_stt.wav_info(rec) else ""
+                if person is not None:
+                    mixed = rec.with_name(rec.stem + "-mixed.wav")
+                    _mix(rec, person, mixed, args.person_db)
+                    rec = mixed
+                scores = _score(s, rec, models, None if args.no_person and not args.synthetic else phrase)
                 row = {"round": rnd + 1, "aec_requested": aec, "aec_active": active, "level_db": round(level, 1),
-                       "echo_leak": round(handsfree.leaked(ECHO, text), 3)}
-                if not args.no_person:
-                    row["person_wer"] = round(handsfree.wer(phrase, _without(text, ECHO)), 3)
+                       "models": scores}
                 results.append(row)
                 if not args.json:
-                    extra = f", person WER {row['person_wer']:.0%}" if "person_wer" in row else ""
-                    print(f"  AEC {'on ' if aec else 'off'} (active={active}): echo leak {row['echo_leak']:.0%}{extra}, "
-                          f"level {row['level_db']} dBFS")
-    summary = {"tts": source, "echo_seconds": round(seconds, 2), "results": results}
+                    for model, sc in scores.items():
+                        extra = f", person WER {sc['person_wer']:.0%}" if "person_wer" in sc else ""
+                        print(f"  AEC {'on ' if aec else 'off'} (active={active}) {model:<9}: echo leak {sc['echo_leak']:.0%}{extra}, "
+                              f"level {row['level_db']} dBFS")
+    summary = {"tts": source, "echo_seconds": round(seconds, 2), "synthetic_person": bool(args.synthetic),
+               "results": results}
     if args.json:
         print(json.dumps(summary))
     return 0

@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Barge-in pause and resume (feat/handsfree-pause-resume)
+
+#### Changed
+
+- Barge-in pauses TTS (SIGSTOP) instead of stopping it. The utterance decides
+  what happens next: a prompt discards the rest, anything else resumes it.
+  `LLSTT_BARGE_IN` is now `pause` (the default), `duck`, `stop` or `off`;
+  `true` and `false` still work.
+- Hands-free ends an utterance after a 1.0 s pause (was 0.8 s).
+
+#### Added
+
+- Barge-in safety: a hard resume timeout, resuming on every exit path, and
+  recovery of players a killed session left paused.
+- `aec-test --barge-in`, `--synthetic`, `--models` and `--person-db`.
+
+#### Fixed
+
+- aec-test scoring: echo words were removed from the transcript before
+  scoring, which also deleted the phrase's own common words. That inflated the
+  person WER (27% for a correct transcript) and the echo leak.
+
 ### Hands-free (feat/full-duplex)
 
 #### Added

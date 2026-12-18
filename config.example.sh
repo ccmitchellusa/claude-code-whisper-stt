@@ -56,11 +56,19 @@
 # After the wake word alone ("Claude."), the next utterance within this many seconds needs none.
 : "${LLSTT_HF_FOLLOWUP_SECONDS:=10}"; export LLSTT_HF_FOLLOWUP_SECONDS
 # The pause after speech that ends an utterance.
-: "${LLSTT_HF_SILENCE_SECONDS:=0.8}"; export LLSTT_HF_SILENCE_SECONDS
+: "${LLSTT_HF_SILENCE_SECONDS:=1.0}"; export LLSTT_HF_SILENCE_SECONDS
 # Hard limit: hands-free turns itself off after this many minutes.
 : "${LLSTT_HF_MAX_MINUTES:=60}"; export LLSTT_HF_MAX_MINUTES
-# Speaking over TTS stops it (barge-in). Needs echo cancellation.
-: "${LLSTT_BARGE_IN:=true}"; export LLSTT_BARGE_IN
+# Speaking over TTS (barge-in; needs echo cancellation):
+#   pause - freeze it at once; a prompt (wake word) discards the rest, anything else resumes it
+#   duck  - lower the output volume instead, then restore it (a prompt still discards)
+#   stop  - stop it as soon as you start speaking
+#   off   - talk over it
+: "${LLSTT_BARGE_IN:=pause}"; export LLSTT_BARGE_IN
+# A paused TTS always resumes after this many seconds, whatever happens.
+: "${LLSTT_BARGE_IN_TIMEOUT:=30}"; export LLSTT_BARGE_IN_TIMEOUT
+# duck: the volume while you speak, as a percentage of the current one.
+: "${LLSTT_DUCK_LEVEL:=20}"; export LLSTT_DUCK_LEVEL
 # The claude-code-piper-tts checkout, so barge-in uses its own 'stop' command
 # (otherwise only its audio players are stopped).
 # export LLSTT_PIPER_DIR=$HOME/Code/claude-code-piper-tts

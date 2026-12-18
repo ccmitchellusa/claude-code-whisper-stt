@@ -254,6 +254,172 @@ def stop_tts(s: Settings) -> str:
     return "players"
 
 
+def playing_players(s: Settings) -> list[int]:
+    """Piper's audio players that are alive now, from its per-host pid files."""
+    pids = []
+    for pid_file in ll_stt.glob.glob(s.tts_pid_glob):
+        pid = ll_stt.read_pid(Path(pid_file))
+        if pid and ll_stt.pid_alive(pid) and _comm(pid) in ll_stt.PLAYERS:
+            pids.append(pid)
+    return pids
+
+
+def _comm(pid: int) -> str:
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return os.path.basename(out.strip())
+
+
+def _signal(pid: int, sig: int) -> bool:
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def output_volume() -> int | None:
+    try:
+        out = subprocess.run(["osascript", "-e", "output volume of (get volume settings)"],
+                             capture_output=True, text=True, timeout=3).stdout.strip()
+        return int(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def set_output_volume(level: int) -> None:
+    try:
+        subprocess.run(["osascript", "-e", f"set volume output volume {int(level)}"], capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+class BargeIn:
+    """One interruption of TTS while the person speaks.
+
+    pause: SIGSTOP Piper's playing afplay (it goes silent within ~100 ms); when the
+           utterance is decided, a prompt (it passed the wake word) discards the
+           rest, anything else SIGCONTs it, so it resumes where it stopped.
+    duck:  lower the output volume instead, then restore it (and discard on a prompt).
+    stop:  stop TTS at once, as soon as speech starts.
+
+    Safety: a paused player is resumed after LLSTT_BARGE_IN_TIMEOUT seconds whatever
+    happens; every exit path (shutdown, pause conditions, errors) resumes; the
+    paused pids are recorded so the next start resumes them if this process died.
+    """
+
+    def __init__(self, s: Settings, clock, emit, record: Path, volume_get=output_volume, volume_set=set_output_volume):
+        self.s, self.clock, self.emit, self.record = s, clock, emit, record
+        self.volume_get, self.volume_set = volume_get, volume_set
+        self.active = False
+        self.mode = ""
+        self.pids: list[int] = []
+        self.volume: int | None = None
+        self.started = 0.0
+        self.token = 0
+        self._last_poll = 0.0
+        # The main loop (begin, poll) and the transcription worker (settle) both act on
+        # the paused players; one at a time, or a poll could re-pause what settle resumed.
+        self._mutex = threading.RLock()
+
+    def _save(self) -> None:
+        if self.active:
+            self.record.write_text(json.dumps({"pids": self.pids, "volume": self.volume}))
+        else:
+            self.record.unlink(missing_ok=True)
+
+    def recover(self) -> None:
+        """Resume what a previous, killed process left paused."""
+        try:
+            data = json.loads(self.record.read_text())
+        except (OSError, ValueError):
+            return
+        for pid in data.get("pids", []):
+            if ll_stt.pid_alive(pid) and _comm(pid) in ll_stt.PLAYERS:
+                _signal(pid, signal.SIGCONT)
+        if data.get("volume") is not None:
+            self.volume_set(data["volume"])
+        self.record.unlink(missing_ok=True)
+        ll_stt.log(self.s, "resumed TTS left paused by an earlier session")
+
+    def begin(self, mode: str) -> None:
+        with self._mutex:
+            self._begin(mode)
+
+    def _begin(self, mode: str) -> None:
+        start = time.monotonic()
+        if mode == "stop":
+            how = stop_tts(self.s)
+            self.emit({"event": "barge_in", "how": "stop", "via": how, "pause_ms": int((time.monotonic() - start) * 1000)})
+            return
+        self.active, self.mode, self.started, self.pids = True, mode, self.clock(), []
+        self.token += 1
+        if mode == "duck":
+            self.volume = self.volume_get()
+            if self.volume is not None:
+                self.volume_set(max(1, self.volume * self.s.duck_level // 100))
+            self.pids = playing_players(self.s)
+        else:
+            self._pause_new()
+        self._save()
+        self.emit({"event": "barge_in", "how": mode, "players": len(self.pids), "pause_ms": int((time.monotonic() - start) * 1000)})
+        ll_stt.log(self.s, f"barge-in: {mode} ({len(self.pids)} player(s))")
+
+    def _pause_new(self) -> None:
+        for pid in playing_players(self.s):
+            if pid not in self.pids and _signal(pid, signal.SIGSTOP):
+                self.pids.append(pid)
+
+    def poll(self) -> None:
+        """While the person still talks: pause a player that started meanwhile; enforce the timeout."""
+        with self._mutex:
+            self._poll()
+
+    def _poll(self) -> None:
+        if not self.active:
+            return
+        now = self.clock()
+        if now - self.started >= self.s.barge_in_timeout:
+            self._settle(False, "timeout")
+            return
+        if self.mode == "pause" and now - self._last_poll >= 0.15:
+            self._last_poll = now
+            before = len(self.pids)
+            self._pause_new()
+            if len(self.pids) != before:
+                self._save()
+
+    def settle(self, prompt: bool, why: str) -> None:
+        with self._mutex:
+            self._settle(prompt, why)
+
+    def _settle(self, prompt: bool, why: str) -> None:
+        if not self.active:
+            return
+        alive = [p for p in self.pids if ll_stt.pid_alive(p)]
+        if prompt:
+            action = "discarded"
+            if self.s.piper_dir and (Path(self.s.piper_dir).expanduser() / "bin" / "ll-tts-voice.sh").is_file():
+                stop_tts(self.s)
+            for pid in alive:  # a stopped process acts on SIGTERM only once continued
+                _signal(pid, signal.SIGTERM)
+                _signal(pid, signal.SIGCONT)
+        else:
+            action = "resumed" if alive else "gone"
+            for pid in alive:
+                _signal(pid, signal.SIGCONT)
+        if self.volume is not None:
+            self.volume_set(self.volume)
+        held_ms = int((self.clock() - self.started) * 1000)
+        self.emit({"event": "barge_in_end", "action": action, "why": why, "held_ms": held_ms,
+                   "players": len(self.pids), "exited": len(self.pids) - len(alive)})
+        ll_stt.log(self.s, f"barge-in {action} ({why}) after {held_ms} ms")
+        self.active, self.pids, self.volume, self.mode = False, [], None, ""
+        self._save()
+
+
 # ----------------------------------------------------------------- session --
 
 class HandsFree:
@@ -278,6 +444,7 @@ class HandsFree:
         self.capture: Capture | None = None
         self.half_mute_until = 0.0
         self.counts = {"utterances": 0, "accepted": 0, "ignored": 0, "barge_ins": 0}
+        self.barge = BargeIn(s, clock, self.emit, self.run_dir / "barge_in.json")
 
     # -- outputs
     def emit(self, ev: dict) -> None:
@@ -326,21 +493,32 @@ class HandsFree:
             job = self.jobs.get()
             if job is None:
                 return
-            pcm, ended = job
+            pcm, ended, token = job if len(job) == 3 else (*job, 0)
             try:
                 result = self.transcribe(pcm)
-            except SttError as err:
-                self.emit({"event": "error", "code": err.code, "message": err.message})
+            except Exception as err:  # noqa: BLE001 - never leave TTS paused on a failure
+                self._settle_for(token, False, "error")
+                if isinstance(err, SttError):
+                    self.emit({"event": "error", "code": err.code, "message": err.message})
+                else:
+                    self.emit({"event": "error", "code": "transcription_failed", "message": type(err).__name__})
                 continue
             latency = int((self.clock() - ended) * 1000)
-            self.handle_text(result.get("text", ""), latency)
+            self.handle_text(result.get("text", ""), latency, token)
 
-    def handle_text(self, text: str, latency_ms: int) -> None:
+    def _settle_for(self, token: int, prompt: bool, why: str) -> None:
+        if token and self.barge.active and self.barge.token == token:
+            self.barge.settle(prompt, why)
+
+    def handle_text(self, text: str, latency_ms: int, token: int = 0) -> None:
         self.counts["utterances"] += 1
         mode = self.s.wake_mode
         if mode == "wake" and self.clock() < self.followup_until:
             mode = "always"  # the wake word alone opened a follow-up window
         accepted, out = wake_gate(text, self.s.wake_words, mode)
+        # The interruption this utterance caused: a prompt (wake word passed) discards
+        # the paused speech, anything else lets it carry on.
+        self._settle_for(token, accepted, "prompt" if accepted else ("not_addressed" if text.strip() else "empty"))
         if not accepted:
             self.counts["ignored"] += 1
             # Only the fact, never the words, of an utterance without the wake word.
@@ -401,6 +579,8 @@ class HandsFree:
         if self.capture:
             self.capture.stop()
             self.capture = None
+        if self.seg.active:
+            self.barge.settle(False, "interrupted")  # that utterance is dropped
         self.seg.reset()
         self.lock.release()
 
@@ -408,6 +588,7 @@ class HandsFree:
     def run(self) -> str:
         self.worker_thread = threading.Thread(target=self.worker, daemon=True)
         self.worker_thread.start()
+        self.barge.recover()
         last_lock_poll = [0.0, False]
         last_check = 0.0
         reason = ""
@@ -431,6 +612,7 @@ class HandsFree:
                         paused = ""
                         self.open_capture()
                     if paused:
+                        self.barge.poll()
                         self.stop_event.wait(1.0)
                         continue
                 frame = self.capture.read()
@@ -446,6 +628,7 @@ class HandsFree:
             self.close_capture()
             self.jobs.put(None)
             self.worker_thread.join(60)  # finish the utterance already captured
+            self.barge.settle(False, "shutdown")
             for f in self.inbox.iterdir():
                 f.unlink(missing_ok=True)
             self.write_state(on=False, state="off", reason=reason or "stopped")
@@ -462,21 +645,20 @@ class HandsFree:
                 if self.seg.active or self.seg.history:
                     self.seg.reset()
                 return
+        self.barge.poll()
         for kind, pcm in self.seg.feed(frame):
             if kind == "start":
                 self.on_speech_start(aec)
             elif kind == "end":
                 self.lock.release()
-                self.jobs.put((pcm, self.clock()))
+                self.jobs.put((pcm, self.clock(), self.barge.token if self.barge.active else 0))
                 self.emit({"event": "speech_end", "seconds": round(len(pcm) / 2 / RATE, 2)})
 
     def on_speech_start(self, aec: bool) -> None:
         self.emit({"event": "speech_start"})
-        if aec and self.s.barge_in and tts_speaking(self.s):
-            how = stop_tts(self.s)
+        if aec and self.s.barge_in != "off" and not self.barge.active and tts_speaking(self.s):
             self.counts["barge_ins"] += 1
-            self.emit({"event": "barge_in", "how": how})
-            ll_stt.log(self.s, f"barge-in: stopped TTS ({how})")
+            self.barge.begin(self.s.barge_in)
         # Hold Piper's lock while the person talks, so new speech waits for them.
         if self.s.tts_policy != "ignore":
             self._try_lock()
@@ -594,21 +776,35 @@ def words_of(text: str) -> list[str]:
     return re.findall(r"[a-z0-9']+", (text or "").lower())
 
 
-def wer(reference: str, hypothesis: str) -> float:
-    """Word error rate: word-level edit distance over the reference length."""
+def wer(reference: str, hypothesis: str, free_insertions: set[str] | frozenset = frozenset()) -> float:
+    """Word error rate: word-level edit distance over the reference length.
+
+    Inserted words in free_insertions cost nothing, so leaked echo words do not count
+    against the person's phrase (echo leakage is measured separately). Removing such
+    words from the transcript instead would also delete the phrase's own "the" and
+    "and" and report errors that are not there.
+    """
     ref, hyp = words_of(reference), words_of(hypothesis)
     if not ref:
-        return 0.0 if not hyp else 1.0
-    prev = list(range(len(hyp) + 1))
+        return 0.0 if not [w for w in hyp if w not in free_insertions] else 1.0
+    prev = [0]
+    for h in hyp:
+        prev.append(prev[-1] + (0 if h in free_insertions else 1))
     for i, r in enumerate(ref, 1):
         cur = [i] + [0] * len(hyp)
         for j, h in enumerate(hyp, 1):
-            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (r != h))
+            ins = 0 if h in free_insertions else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + ins, prev[j - 1] + (r != h))
         prev = cur
     return prev[-1] / len(ref)
 
 
-def leaked(echo: str, hypothesis: str) -> float:
-    """Share of the echo sentence's distinct words that appear in the transcript."""
-    e = set(words_of(echo))
-    return len(e & set(words_of(hypothesis))) / len(e) if e else 0.0
+def leaked(echo: str, hypothesis: str, spoken: str = "") -> float:
+    """Share of the echo sentence's distinct words that appear in the transcript.
+
+    Words the person also said (`spoken`) are left out on both sides, or a phrase's
+    own "the" and "and" would count as leaked echo.
+    """
+    own = set(words_of(spoken))
+    e = set(words_of(echo)) - own
+    return len(e & (set(words_of(hypothesis)) - own)) / len(e) if e else 0.0

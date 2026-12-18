@@ -119,11 +119,16 @@ class Settings:
         self.aec = _env("LLSTT_AEC", "auto")  # auto | on | off
         self.wake_mode = _env("LLSTT_WAKE", "wake")  # wake | always
         self.wake_words = [w.strip() for w in _env("LLSTT_WAKE_WORDS", "claude,claud").split(",") if w.strip()]
-        self.barge_in = _env("LLSTT_BARGE_IN", "true") == "true"
+        # pause (SIGSTOP the TTS, then resume or discard) | stop | duck | off; true/false as pause/off.
+        self.barge_in = {"true": "pause", "false": "off"}.get(_env("LLSTT_BARGE_IN", "pause"), _env("LLSTT_BARGE_IN", "pause"))
+        if self.barge_in not in ("pause", "stop", "duck", "off"):
+            self.barge_in = "pause"
+        self.barge_in_timeout = max(1.0, _num("LLSTT_BARGE_IN_TIMEOUT", 30))
+        self.duck_level = int(min(100, max(0, _num("LLSTT_DUCK_LEVEL", 20))))
         self.piper_dir = _env("LLSTT_PIPER_DIR", "")
         self.pause_files = [p.strip() for p in _env("LLSTT_PAUSE_FILES", "").split(",") if p.strip()]
         self.hf_max_minutes = max(1.0, _num("LLSTT_HF_MAX_MINUTES", 60))
-        self.hf_end_silence = max(0.3, _num("LLSTT_HF_SILENCE_SECONDS", 0.8))
+        self.hf_end_silence = max(0.3, _num("LLSTT_HF_SILENCE_SECONDS", 1.0))
         self.hf_min_speech = max(0.06, _num("LLSTT_HF_MIN_SPEECH_SECONDS", 0.25))
         self.hf_followup_seconds = max(0.0, _num("LLSTT_HF_FOLLOWUP_SECONDS", 10))
         self.hf_timestamps = _env("LLSTT_HF_TIMESTAMPS", "false") == "true"
@@ -1136,6 +1141,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("aec-test", help="measure echo cancellation: play TTS while you read a phrase")
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--no-person", action="store_true", help="echo only: nobody speaks")
+    p.add_argument("--synthetic", action="store_true",
+                   help="no person needed: mix a generated voice into the real (echo-cancelled) recording")
+    p.add_argument("--person-db", type=float, default=-26.0, help="--synthetic: the voice's level in dBFS RMS")
+    p.add_argument("--models", help="comma-separated models to compare on the same recordings (default: the active one)")
+    p.add_argument("--barge-in", action="store_true",
+                   help="real barge-in through hands-free: TTS starts, you interrupt; reports pause latency, resume/discard, WER")
     p.add_argument("--json", action="store_true", dest="json_sub")
 
     sub.add_parser("stop", help="finish the current recording now and transcribe it")

@@ -182,7 +182,7 @@ bin/ll-stt handsfree run       # foreground in a terminal: prints each accepted 
 
 Hands-free listens continuously, with no button to press. An energy VAD
 segments what you say into utterances: one starts after 250 ms of speech and
-ends after a 0.8 s pause (`LLSTT_HF_SILENCE_SECONDS`). Each utterance is
+ends after a 1.0 s pause (`LLSTT_HF_SILENCE_SECONDS`). Each utterance is
 transcribed locally and then gated:
 
 - **Wake word** (`LLSTT_WAKE=wake`, the default): only an utterance that
@@ -214,10 +214,27 @@ With echo cancellation (**full duplex**):
   with cancellation, 0% of a Piper sentence's words reached the transcript
   and the residual level was -51 to -57 dBFS; without it, 95% of the words
   were transcribed, at -22.5 dBFS.
-- **Barge-in**: when you start speaking while Piper talks, `ll-stt` runs
-  Piper's own `ll-tts-voice.sh stop` (set `LLSTT_PIPER_DIR`; otherwise it
-  stops Piper's audio players). It then holds Piper's audio lock until you
-  finish, so the next response waits for you.
+- **Barge-in** (`LLSTT_BARGE_IN`, default `pause`): when you start speaking
+  while Piper talks, its playing `afplay`, found through Piper's
+  `/tmp/ll-tts-playing.*.pid` files, is frozen with SIGSTOP and falls silent
+  within about 100 ms. When your utterance has been transcribed:
+  - It **passed the wake word** (a prompt, or "Claude." on its own): the rest
+    of the speech is discarded. With `LLSTT_PIPER_DIR` set, this uses Piper's
+    own `ll-tts-voice.sh stop`; otherwise the frozen player is ended.
+  - **Anything else** (talking to someone in the room, a cough): the player is
+    continued with SIGCONT and resumes exactly where it paused.
+
+  A player that Piper starts while you are still talking is paused too.
+  `duck` lowers the output volume to `LLSTT_DUCK_LEVEL` (20%) instead of
+  freezing, then restores it. `stop` stops the speech as soon as you start, and
+  `off` lets you talk over it.
+
+  Paused speech never stays frozen:
+  - it resumes after `LLSTT_BARGE_IN_TIMEOUT` (30 s) whatever happens;
+  - every other way out resumes it as well: a failed transcription, a pause
+    condition, hands-free turning off, or the player exiting on its own;
+  - the paused pids are recorded, so if `ll-stt` itself is killed, the next
+    hands-free start resumes them.
 
 Without it (the helper is not built, voice processing fails, or
 `LLSTT_AEC=off`) hands-free runs **half duplex**. The microphone is deaf
@@ -225,10 +242,40 @@ while Piper speaks and for 0.4 s after, so Claude still is not transcribed,
 but you cannot interrupt it. `LLSTT_AEC=on` refuses to start without
 cancellation instead of falling back.
 
-Measure it on your own Mac: `bin/ll-stt aec-test` plays a Piper sentence and
-asks you to read a phrase while it plays. It then reports, with and without
-cancellation, how much of the TTS leaked into the transcript and the word
-error rate of what you said.
+Measure it on your own Mac:
+
+```bash
+bin/ll-stt aec-test                          # you read a phrase while Piper talks, AEC on and off
+bin/ll-stt aec-test --synthetic              # no person: a generated voice mixed into the real recording
+bin/ll-stt aec-test --models base.en,small.en  # compare models on the same recordings
+bin/ll-stt aec-test --barge-in               # the realistic case through hands-free (below)
+```
+
+The first three report, with and without cancellation, how much of the TTS
+leaked into the transcript and the word error rate of the phrase. Leaked echo
+words are not counted against the phrase, and words the person also said are
+not counted as leaked.
+
+`--barge-in` runs the real hands-free loop with barge-in `pause`. An
+announcement plays and you interrupt it twice. The first time you speak without
+the wake word, and the announcement should pause and then resume. The second
+time you say "Claude, …", and it should pause and then be discarded. The test
+reports how soon after you started speaking the speech paused, what happened
+to it, and the WER of the prompt. With `--no-person` it checks that the
+announcement plays through without a false barge-in.
+
+Measured on an Apple-silicon MacBook Pro:
+- `--barge-in --no-person` played a 17 s announcement through with no false
+  trigger.
+- `--synthetic` (the real echo-cancelled recording plus a generated voice at
+  -26 and -32 dBFS) gave 0% WER and 0% leak with cancellation, for both
+  base.en and small.en. Without cancellation it gave 73 to 88% WER and 95%
+  leak.
+
+small.en brings no gain in that test and is about three times slower, so
+base.en stays the default. The synthetic test cannot show how the canceller
+treats a real voice during double talk; the live `aec-test` and `--barge-in`
+can.
 
 ### Privacy for an open microphone
 
@@ -247,8 +294,11 @@ error rate of what you said.
   two minutes if nobody does.
 
 Latency, measured on the same Mac with base.en and the warm server: text is
-ready about 0.15 s after the utterance is segmented, which means about 0.95 s
-after you stop speaking, because the 0.8 s pause has to pass first. Idle CPU
+ready about 0.15 s after the utterance is segmented, which means about 1.15 s
+after you stop speaking, because the 1.0 s end-of-utterance pause
+(`LLSTT_HF_SILENCE_SECONDS`) has to pass first. It is 1.0 s rather than 0.8 s
+so that a pause mid-sentence does not split a prompt, which would leave its
+second half without the wake word. Idle CPU
 while listening: the helper with voice processing uses about 10% of one core
 and the Python side about 0.3%. Without echo cancellation the helper uses
 about 0.5%.

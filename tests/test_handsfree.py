@@ -109,6 +109,11 @@ def test_wer_and_leak():
     assert handsfree.wer("open the build log", "open the build log") == 0
     assert handsfree.wer("open the build log", "open a build") == 0.5
     assert handsfree.leaked("sunny with a breeze", "it is sunny") == 0.25
+    assert handsfree.leaked("the weather and the breeze", "open the log and show me", "open the log and show me") == 0
+    # Leaked echo words are free insertions, and the phrase keeps its own common words.
+    echo = frozenset(handsfree.words_of("the weather is sunny and warm"))
+    assert handsfree.wer("open the build log and show me", "weather open the build log and show me sunny", echo) == 0
+    assert handsfree.wer("open the build log and show me", "open build log and show me", echo) == 1 / 7
 
 
 # ------------------------------------------------------ the session loop --
@@ -225,6 +230,7 @@ def fake_piper(tmp_path, settings):
 
 
 def test_barge_in_stops_piper_and_holds_its_lock(settings, tmp_path):
+    settings.barge_in = "stop"
     marker = fake_piper(tmp_path, settings)
     speaker = hold_tts(settings)
     hosts = []
@@ -242,7 +248,7 @@ def test_barge_in_stops_piper_and_holds_its_lock(settings, tmp_path):
     finally:
         speaker.kill()
     assert marker.exists(), "Piper's stop command was not run"
-    assert {"event": "barge_in", "how": "piper-stop"} in events
+    assert [(e["how"], e["via"]) for e in events if e["event"] == "barge_in"] == [("stop", "piper-stop")]
     assert hosts == ["stt"], "the TTS lock was not held for the person while they spoke"
     assert not settings.tts_lock.exists(), "the lock was not released after the utterance"
 
@@ -254,7 +260,7 @@ def test_no_barge_in_when_tts_is_quiet_or_disabled(settings, tmp_path):
     hf.run()
     assert "barge_in" not in kinds(events) and not marker.exists()
 
-    settings.barge_in = False
+    settings.barge_in = "off"
     speaker = hold_tts(settings)
     try:
         hf, events, _ = session(settings, frames((0.6, SIL), (0.8, SPEECH), (1.0, SIL)), ["Claude, hello"])
@@ -371,3 +377,213 @@ def test_listen_refuses_while_handsfree_is_on(settings, env):
     Path(env["LLSTT_DATA_DIR"], "run", "handsfree.json").write_text('{"on": true, "state": "listening"}')
     r = cli(env, "listen", "--json")
     assert r.returncode == 1 and "hands-free" in r.stdout
+
+
+# ------------------------------------------------------- pause and resume --
+
+@pytest.fixture
+def player(tmp_path, settings):
+    """A stand-in audio player: a tiny program named afplay, registered the way Piper does."""
+    import shutil
+    if not shutil.which("cc"):
+        pytest.skip("cc is needed to build the stand-in player")
+    src = tmp_path / "p.c"
+    src.write_text("#include <unistd.h>\nint main(void){for(int i=0;i<600;i++)usleep(100000);return 0;}\n")
+    exe = tmp_path / "afplay"
+    subprocess.run(["cc", "-o", str(exe), str(src)], check=True)
+    procs = []
+
+    def start():
+        proc = subprocess.Popen([str(exe)])
+        procs.append(proc)
+        (tmp_path / f"ll-tts-playing.claude-{len(procs)}.pid").write_text(f"{proc.pid}\n")
+        return proc
+
+    yield start
+    for proc in procs:
+        try:
+            os.kill(proc.pid, 18)  # SIGCONT, in case a failing test left it stopped
+        except OSError:
+            pass
+        proc.kill()
+
+
+def proc_state(pid):
+    return subprocess.run(["ps", "-p", str(pid), "-o", "state="], capture_output=True, text=True).stdout.strip()
+
+
+def utterance_session(settings, texts, during=None):
+    """Speech while TTS speaks; `during(hf)` runs at the utterance's last frame."""
+    fr = frames((0.6, SIL), (0.8, SPEECH), (1.0, SIL))
+    hf, events, _ = session(settings, fr, texts)
+    seen = {}
+    orig = hf.on_frame
+    n = {"i": 0}
+
+    def hook(f):
+        n["i"] += 1
+        orig(f)
+        if hf.barge.active and hf.barge.pids and "state" not in seen:
+            seen["state"] = {p: proc_state(p) for p in hf.barge.pids}
+            if during:
+                during(hf)
+
+    hf.on_frame = hook
+    return hf, events, seen
+
+
+def test_pause_then_resume_when_not_addressed(settings, player):
+    settings.wake_mode = "wake"
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        hf, events, seen = utterance_session(settings, ["that was my neighbour"])
+        hf.run()
+        assert list(seen["state"].values())[0].startswith("T"), "the player was not stopped while the person spoke"
+        assert proc_state(tts.pid).startswith(("S", "R")), "the player was not resumed"
+        assert tts.poll() is None
+        end = [e for e in events if e["event"] == "barge_in_end"][0]
+        assert (end["action"], end["why"]) == ("resumed", "not_addressed")
+        assert [e["how"] for e in events if e["event"] == "barge_in"] == ["pause"]
+    finally:
+        speaker.kill()
+    assert not (hf.run_dir / "barge_in.json").exists()
+
+
+def test_pause_then_discard_on_a_prompt(settings, player):
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        hf, events, seen = utterance_session(settings, ["Claude, stop and run the tests"])
+        hf.run()
+        assert list(seen["state"].values())[0].startswith("T")
+        tts.wait(3)  # killed, not left frozen
+        end = [e for e in events if e["event"] == "barge_in_end"][0]
+        assert (end["action"], end["why"]) == ("discarded", "prompt")
+    finally:
+        speaker.kill()
+
+
+def test_a_bare_wake_word_also_discards(settings, player):
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        hf, events, _ = utterance_session(settings, ["Claude."])
+        hf.run()
+        tts.wait(3)
+        assert [e["action"] for e in events if e["event"] == "barge_in_end"] == ["discarded"]
+    finally:
+        speaker.kill()
+
+
+def test_pause_times_out_and_resumes(settings, player):
+    settings.barge_in_timeout = 1.0
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        # A long utterance: the 1 s limit passes before it ends.
+        fr = frames((0.6, SIL), (2.5, SPEECH), (1.0, SIL))
+        hf, events, _ = session(settings, fr, ["Claude, a long thought"])
+        hf.run()
+        end = [e for e in events if e["event"] == "barge_in_end"]
+        assert [(e["action"], e["why"]) for e in end] == [("resumed", "timeout")]
+        assert proc_state(tts.pid).startswith(("S", "R"))
+    finally:
+        speaker.kill()
+
+
+def test_player_exiting_while_paused(settings, player):
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        def kill_it(hf):
+            tts.kill()
+            tts.wait()
+        hf, events, _ = utterance_session(settings, ["not for you"], during=kill_it)
+        hf.run()
+        end = [e for e in events if e["event"] == "barge_in_end"][0]
+        assert (end["action"], end["exited"]) == ("gone", 1)
+    finally:
+        speaker.kill()
+
+
+def test_transcription_failure_resumes(settings, player):
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        fr = frames((0.6, SIL), (0.8, SPEECH), (1.0, SIL))
+        hf, events, _ = session(settings, fr, [])
+
+        def boom(pcm):
+            raise ll_stt.SttError("transcription_failed", "x")
+
+        hf.transcribe = boom
+        hf.run()
+        assert [(e["action"], e["why"]) for e in events if e["event"] == "barge_in_end"] == [("resumed", "error")]
+        assert proc_state(tts.pid).startswith(("S", "R"))
+    finally:
+        speaker.kill()
+
+
+def test_shutdown_mid_utterance_resumes(settings, player):
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        fr = frames((0.6, SIL), (1.5, SPEECH))  # capture ends while the person is still talking
+        hf, events, _ = session(settings, fr, [])
+        hf.run()
+        assert proc_state(tts.pid).startswith(("S", "R"))
+        assert [e["action"] for e in events if e["event"] == "barge_in_end"] == ["resumed"]
+    finally:
+        speaker.kill()
+
+
+def test_recover_resumes_what_a_killed_session_left_paused(settings, player):
+    tts = player()
+    os.kill(tts.pid, 17)  # SIGSTOP, as a session killed with -9 would leave it
+    hf, events, _ = session(settings, [], [])
+    (hf.run_dir / "barge_in.json").write_text(f'{{"pids": [{tts.pid}], "volume": null}}')
+    hf.run()
+    assert proc_state(tts.pid).startswith(("S", "R"))
+    assert not (hf.run_dir / "barge_in.json").exists()
+
+
+def test_duck_lowers_then_restores_the_volume(settings, player):
+    settings.barge_in = "duck"
+    speaker = hold_tts(settings)
+    tts = player()
+    volumes = []
+    try:
+        hf, events, _ = utterance_session(settings, ["not for you"])
+        hf.barge.volume_get = lambda: 60
+        hf.barge.volume_set = volumes.append
+        hf.run()
+    finally:
+        speaker.kill()
+    assert volumes == [12, 60]
+    assert tts.poll() is None and proc_state(tts.pid).startswith(("S", "R"))  # never stopped
+
+
+def test_player_starting_mid_utterance_is_paused_too(settings, player):
+    speaker = hold_tts(settings)  # TTS is "speaking" (synthesizing) but nothing plays yet
+    started = {}
+    try:
+        fr = frames((0.6, SIL), (1.2, SPEECH), (1.0, SIL))
+        hf, events, _ = session(settings, fr, ["just talking"])
+        orig = hf.on_frame
+        n = {"i": 0}
+
+        def hook(f):
+            n["i"] += 1
+            if n["i"] == 40 and "p" not in started:
+                started["p"] = player()
+            if n["i"] == 60 and "p" in started:
+                started["state"] = proc_state(started["p"].pid)
+            orig(f)
+
+        hf.on_frame = hook
+        hf.run()
+    finally:
+        speaker.kill()
+    assert started["state"].startswith("T")
+    assert proc_state(started["p"].pid).startswith(("S", "R"))
