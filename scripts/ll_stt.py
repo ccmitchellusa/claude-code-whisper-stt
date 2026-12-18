@@ -133,6 +133,9 @@ class Settings:
         self.control_mute = _words("LLSTT_CONTROL_MUTE", "mute")
         self.control_unmute = _words("LLSTT_CONTROL_UNMUTE", "unmute")
         self.control_unmute_reply = _env("LLSTT_CONTROL_UNMUTE_REPLY", "Voice on")
+        self.control_volume_down = _words("LLSTT_CONTROL_VOLUME_DOWN", "volume lower,volume down,quieter,softer")
+        self.control_volume_up = _words("LLSTT_CONTROL_VOLUME_UP", "volume higher,volume up,louder")
+        self.control_volume_reply = _env("LLSTT_CONTROL_VOLUME_REPLY", "Volume {percent} percent")
         # Utterances up to this long are transcribed with the control words as a prompt.
         self.control_prompt_seconds = _num("LLSTT_CONTROL_PROMPT_SECONDS", 1.5)
         self.barge_in_timeout = max(1.0, _num("LLSTT_BARGE_IN_TIMEOUT", 30))

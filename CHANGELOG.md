@@ -26,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the whole utterance; the word lists are configurable; short utterances get a
   vocabulary prompt.
 - A third `aec-test --barge-in` round: "hush" over two queued Piper messages.
+- Volume control words ("volume down", "quieter", "softer", "volume up",
+  "louder") step Piper's own volume and confirm it aloud at the new level.
 
 #### Fixed
 

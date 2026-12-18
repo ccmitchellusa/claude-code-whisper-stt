@@ -291,6 +291,8 @@ and so does a "please" before or after.
 | "Hush", "Shh", "Shush", "Quiet" | Stop only the message playing now; Piper's queue carries on |
 | "Mute" | Piper's own `mute` (persistent; also stops what is speaking) |
 | "Unmute" | Piper's `unmute`, then it says "Voice on" |
+| "Volume down", "Volume lower", "Quieter", "Softer" | Piper's own volume 10% lower, confirmed aloud at the new level ("Volume 80 percent") |
+| "Volume up", "Volume higher", "Louder" | Piper's own volume 10% higher, confirmed the same way |
 
 Inside a sentence these are ordinary words: "mute the build log warnings" is
 a prompt. Spellings are matched loosely, so "Shh.", "Shhh!", "SSSH." and
@@ -299,8 +301,11 @@ the control words as a vocabulary prompt. In tests with synthesized voices,
 base.en wrote "Mute" as "NUT." and "Hush" as "Ash." without the prompt, and
 "Mute." and "Hush." with it. The cost is that a burst of noise may be heard as
 "Shh". At worst that ends the current message; it can never mute. The words
-are configurable (`LLSTT_CONTROL_HUSH`, `_MUTE`, `_UNMUTE`). `mute` and
-`unmute` need `LLSTT_PIPER_DIR`. The log records only `control: hush`, never
+are configurable (`LLSTT_CONTROL_HUSH`, `_MUTE`, `_UNMUTE`, `_VOLUME_DOWN`,
+`_VOLUME_UP`). Mute, unmute and volume need `LLSTT_PIPER_DIR`, and volume needs
+a Piper version with `ll-tts-voice.sh volume`. The volume is Piper's
+playback volume only, never the system volume. A message that is already
+playing keeps its volume, and the next one uses the new level. The log records only `control: hush`, never
 the transcript.
 
 ### Privacy for an open microphone

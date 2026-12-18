@@ -598,6 +598,11 @@ def test_player_starting_mid_utterance_is_paused_too(settings, player):
     ("Quiet, please.", "hush"), ("Hush, please.", "hush"), ("Please, quiet.", "hush"),
     ("Claude, hush.", "hush"), ("Hey Claude, shh!", "hush"),
     ("Mute.", "mute"), ("Claude. Mute.", "mute"), ("mute please", "mute"),
+    ("Volume down.", "volume_down"), ("Volume, lower.", "volume_down"), ("Quieter.", "volume_down"),
+    ("Softer, please.", "volume_down"), ("Claude, volume down.", "volume_down"),
+    ("Volume up!", "volume_up"), ("Volume higher.", "volume_up"), ("Louder.", "volume_up"),
+    ("Hey Claude, louder please.", "volume_up"),
+    ("Turn the volume down on the alerts.", ""), ("Louder than the music.", ""), ("Volume.", ""),
     ("Unmute.", "unmute"), ("Un-mute.", "unmute"), ("un mute", "unmute"), ("Claude, unmute.", "unmute"),
     # Inside a longer sentence they are ordinary words.
     ("Mute the build log warnings.", ""), ("Claude, mute the build log warnings.", ""),
@@ -720,3 +725,51 @@ def test_short_utterances_get_the_control_prompt(settings, monkeypatch):
     hf._transcribe(pcm(3.0, SPEECH))
     assert seen[0] == "Claude, Hush. Shh. Shush. Quiet. Mute. Unmute."
     assert seen[1] == "Claude,"
+
+
+
+def volume_piper(tmp_path, settings, start=100):
+    """A stand-in ll-tts-voice.sh that keeps a volume and logs its calls."""
+    root = tmp_path / "piper"
+    (root / "bin").mkdir(parents=True)
+    log, vol = tmp_path / "piper.log", tmp_path / "vol"
+    vol.write_text(str(start))
+    (root / "bin" / "ll-tts-voice.sh").write_text(f"""#!/bin/bash
+echo "$*" >> "{log}"
+v=$(cat "{vol}")
+if [ "$1" = volume ]; then
+  case "$2" in down) v=$((v - 10)) ;; up) v=$((v + 10)) ;; esac
+  echo "$v" > "{vol}"
+  echo "Volume: $v%"
+fi
+""")
+    settings.piper_dir = str(root)
+    return log
+
+
+@pytest.mark.parametrize("said,step,confirm", [("Volume down.", "volume down", "say Volume 90 percent"),
+                                               ("Louder.", "volume up", "say Volume 110 percent")])
+def test_volume_words_step_and_confirm_at_the_new_level(settings, tmp_path, said, step, confirm):
+    log = volume_piper(tmp_path, settings)
+    hf, events, _ = session(settings, frames((0.6, SIL), (0.6, SPEECH), (1.0, SIL)), [said])
+    delivered = []
+    hf.deliver = lambda text, ms: delivered.append(text)
+    hf.run()
+    calls = piper_calls(log, wait_for=confirm)
+    assert calls == [step, "volume", confirm]
+    assert delivered == []
+    assert {"event": "control", "action": step.replace(" ", "_"), "ok": True} in events
+    assert f"control: {step.replace(' ', '_')}" in settings.log_path.read_text()
+
+
+def test_volume_word_during_tts_resumes_it(settings, player, tmp_path):
+    volume_piper(tmp_path, settings)
+    speaker = hold_tts(settings)
+    tts = player()
+    try:
+        hf, events, _ = utterance_session(settings, ["Quieter."])
+        hf.run()
+    finally:
+        speaker.kill()
+    assert [e["action"] for e in events if e["event"] == "barge_in_end"] == ["resumed"]
+    assert proc_state(tts.pid).startswith(("S", "R"))

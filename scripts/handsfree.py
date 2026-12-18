@@ -151,7 +151,8 @@ def _collapse(word: str) -> str:
 
 
 def control_word(text: str, s: Settings) -> str:
-    """'hush', 'mute' or 'unmute' when the WHOLE utterance is a control word, else ''.
+    """'hush', 'mute', 'unmute', 'volume_down' or 'volume_up' when the WHOLE
+    utterance is a control word or phrase, else ''.
 
     Allowed around it: a leading wake word (after an optional "hey"/"ok"), and
     "please" before or after. Anything more makes it an ordinary utterance, so
@@ -168,7 +169,8 @@ def control_word(text: str, s: Settings) -> str:
         toks.pop()
     if not toks or len(toks) > 3:
         return ""
-    for action, words in (("unmute", s.control_unmute), ("mute", s.control_mute), ("hush", s.control_hush)):
+    for action, words in (("volume_down", s.control_volume_down), ("volume_up", s.control_volume_up),
+                          ("unmute", s.control_unmute), ("mute", s.control_mute), ("hush", s.control_hush)):
         allowed = {_collapse(w) for w in words}
         if all(_collapse(tok) in allowed for tok in toks) or _collapse("".join(toks)) in allowed:
             return action
@@ -184,15 +186,22 @@ def control_prompt(s: Settings) -> str:
 
 def piper_cmd(s: Settings, *args: str, wait: bool = True) -> bool:
     """Run Piper's bin/ll-tts-voice.sh; False when no Piper checkout is configured."""
+    return piper_output(s, *args, wait=wait) is not None
+
+
+def piper_output(s: Settings, *args: str, wait: bool = True) -> str | None:
+    """Piper's bin/ll-tts-voice.sh output (stdout), or None when no Piper checkout is configured."""
     script = Path(s.piper_dir).expanduser() / "bin" / "ll-tts-voice.sh" if s.piper_dir else None
     if not script or not script.is_file():
-        return False
+        return None
     argv = ["bash", str(script), *args]
-    if wait:
-        subprocess.run(argv, capture_output=True, timeout=30)
-    else:
+    if not wait:
         subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return True
+        return ""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout
+    except subprocess.TimeoutExpired:
+        return ""
 
 
 # ------------------------------------------------------------ pause checks --
@@ -618,6 +627,16 @@ class HandsFree:
             ok = piper_cmd(self.s, "unmute")
             if ok:
                 piper_cmd(self.s, "say", self.s.control_unmute_reply, wait=False)
+        elif action in ("volume_down", "volume_up"):
+            # Piper's own playback volume (never the system volume); the confirmation
+            # is spoken at the new level, so it is also how it sounds.
+            self._settle_for(token, False, action)
+            out = piper_output(self.s, "volume", "down" if action == "volume_down" else "up")
+            ok = out is not None
+            if ok:
+                m = re.search(r"(\d+)%", piper_output(self.s, "volume") or out or "")
+                if m:
+                    piper_cmd(self.s, "say", self.s.control_volume_reply.format(percent=m.group(1)), wait=False)
         if not ok:
             self._settle_for(token, False, "control_unavailable")
             self.emit({"event": "error", "code": "piper_dir_missing",

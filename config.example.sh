@@ -81,6 +81,9 @@
 : "${LLSTT_CONTROL_MUTE:=mute}"; export LLSTT_CONTROL_MUTE
 : "${LLSTT_CONTROL_UNMUTE:=unmute}"; export LLSTT_CONTROL_UNMUTE
 : "${LLSTT_CONTROL_UNMUTE_REPLY:=Voice on}"; export LLSTT_CONTROL_UNMUTE_REPLY
+#   volume down / up - Piper's own volume -/+ 10%, confirmed aloud at the new level
+: "${LLSTT_CONTROL_VOLUME_DOWN:=volume lower,volume down,quieter,softer}"; export LLSTT_CONTROL_VOLUME_DOWN
+: "${LLSTT_CONTROL_VOLUME_UP:=volume higher,volume up,louder}"; export LLSTT_CONTROL_VOLUME_UP
 # The claude-code-piper-tts checkout, so barge-in uses its own 'stop' command
 # (otherwise only its audio players are stopped).
 # export LLSTT_PIPER_DIR=$HOME/Code/claude-code-piper-tts
