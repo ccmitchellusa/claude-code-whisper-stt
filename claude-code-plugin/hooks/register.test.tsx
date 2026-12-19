@@ -40,6 +40,9 @@ const STATUS: SttStatus = {
   tts_policy: 'stop',
   tts_lock: { held: false, host: '' },
   barge_in: 'pause',
+  wake: 'wake',
+  wake_words: ['nybble', 'nibble', 'claude'],
+  wake_hint: "The assistant's name is Nybble.",
   controls: { hush: ['hush', 'shh', 'shush', 'quiet'], mute: ['mute'], unmute: ['unmute'], volume_down: ['volume down', 'quieter'], volume_up: ['volume up', 'louder'] },
   config: '/home/me/.config/ll-stt/config.sh',
   data_dir: '/home/me/.local/share/ll-stt',
@@ -76,6 +79,17 @@ function world(on: On, opts: { status?: SttStatus; listen?: Result; box?: { text
       const state = on ? HF_ON : { ...HF_ON, on: false, state: 'off', reason: 'stopped' }
       files[`${RUN}/handsfree.json`] = JSON.stringify(state)
       return { value: { ...base, exitCode: 0, stdout: JSON.stringify(on ? state : { stopped: true }), stderr: '' } }
+    }
+    if (cmd === 'wake-words') {
+      const bad = e.argv[3] === 'a'
+      const out = bad ? { error: { code: 'usage', message: "invalid wake word 'a'" } } : { wake_words: e.argv[3]!.split(',').map(w => w.trim().toLowerCase()), handsfree: 'restarted' }
+      return { value: { ...base, exitCode: bad ? 2 : 0, stdout: JSON.stringify(out), stderr: '' } }
+    }
+    if (cmd === 'wake-test') {
+      const text = e.argv[3]!
+      const ok = /^nybble\b/i.test(text)
+      const out = { accepted: ok, delivered: ok ? 'This is a test.' : '', reason: ok ? 'delivered' : 'no wake word', mode: 'wake' }
+      return { value: { ...base, exitCode: 0, stdout: JSON.stringify(out), stderr: '' } }
     }
     if (cmd === 'listen') {
       // Held open until the test sends `stop`, the way a real recording runs until a pause.
@@ -345,5 +359,86 @@ test('without the Piper plugin, the standalone pane carries everything', { optio
   const texts = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text)
   expect(texts.includes('Voice input')).toBe(false) // no section heading when it is the whole pane
   expect(texts.some((x: string) => /control words/.test(x))).toBe(true)
+  await ui.unmount()
+})
+
+
+test('the pane shows the wake words with the primary marked, the hint and the gate', { options: OPTIONS }, async ($, on) => {
+  world(on)
+  mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen-panel' } as any)
+  const ui = await $.ui.mount(PANE)
+  expect((await ui.find({ type: 'Text', text: /nybble \(primary\) · nibble · claude/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /The assistant's name is Nybble\./ }))?.text).toContain('gate wake word')
+  expect((await ui.find({ type: 'Input', key: 'wake:words' }))?.props.value).toBe('nybble, nibble, claude')
+  expect((await ui.find({ type: 'Button', key: 'wake:save' }))?.props.hotkey).toBe('w')
+  expect((await ui.find({ type: 'Button', key: 'wake:test' }))?.props.hotkey).toBe('t')
+  await ui.unmount()
+})
+
+test('the hotkeys are single characters and none is used twice', { options: OPTIONS }, async ($, on) => {
+  world(on)
+  mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen-panel' } as any)
+  const ui = await $.ui.mount(PANE)
+  const keys = (await ui.findAll({ type: 'Button' })).map((b: any) => b.props.hotkey).filter(Boolean) as string[]
+  expect(keys.every(k => /^[0-9a-z]$/.test(k))).toBe(true)
+  expect(new Set(keys).size).toBe(keys.length)
+  expect(keys).toEqual(expect.arrayContaining(['f', 'l', 'h', 'k', 'w', 't']))
+  await ui.unmount()
+})
+
+test('Test runs the gate check with the primary word and shows the verdict, no audio', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen-panel' } as any)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'wake:test' })
+  await clock.advance(100)
+  expect(w.runs).toContain('wake-test Nybble, this is a test. --json')
+  expect(w.runs.some(r => r.startsWith('listen'))).toBe(false)
+  expect((await ui.find({ type: 'Text', text: /accepted, delivers "This is a test\."/ }))).toBeDefined()
+  await ui.unmount()
+})
+
+test('Save sends the field to the CLI and reports what happened to hands-free', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen-panel' } as any)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'wake:save' })
+  await clock.advance(100)
+  expect(w.runs).toContain('wake-words nybble, nibble, claude --json')
+  expect((await ui.find({ type: 'Text', text: /Wake words saved: nybble, nibble, claude \(hands-free restarted/ }))).toBeDefined()
+  await ui.unmount()
+})
+
+test('a bad wake word shows the CLI error in red', { options: OPTIONS }, async ($, on) => {
+  const w = world(on, { status: { ...STATUS, wake_words: ['a'] } })
+  const clock = mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen-panel' } as any)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'wake:save' })
+  await clock.advance(100)
+  expect(w.runs).toContain('wake-words a --json')
+  expect((await ui.find({ type: 'Text', text: /invalid wake word/ }))?.props.color).toBe('red')
+  await ui.unmount()
+})
+
+test('typing in the field then pressing Save sends the typed words', { options: OPTIONS }, async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await start($)
+  await $.command.run({ command: 'listen-panel' } as any)
+  const ui = await $.ui.mount(PANE)
+  await (ui as any).input({ key: 'wake:words', text: 'Robo, bot' })
+  await ui.press({ key: 'wake:save' })
+  await clock.advance(100)
+  expect(w.runs).toContain('wake-words Robo, bot --json')
   await ui.unmount()
 })

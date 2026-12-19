@@ -222,23 +222,60 @@ def read_pid(path: Path) -> int:
 _VALUE = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
 
 
-def config_set(s: Settings, name: str, value: str) -> None:
+def config_set(s: Settings, name: str, value: str, pattern: re.Pattern | None = None) -> None:
     """Write NAME=value into the user config, in the ': "${NAME:=value}"' style.
 
     That style lets an exported environment variable still override the file, the
-    same convention as the Piper TTS project's config.sh.
+    same convention as the Piper TTS project's config.sh. An existing line for NAME
+    is updated in place and keeps its form: the ': "${NAME:=...}"' style or a plain
+    'export NAME="..."' (whose trailing comment is kept). Later duplicates are dropped.
     """
-    if not _VALUE.match(value):
+    if not (pattern or _VALUE).match(value):
         raise SttError("invalid_value", f"refusing to write an unusual value for {name}")
     s.config.parent.mkdir(parents=True, exist_ok=True)
     text = s.config.read_text(encoding="utf-8") if s.config.exists() else "# ll-stt user config; see config.example.sh\n"
-    line = f': "${{{name}:={value}}}"; export {name}'
-    pattern = re.compile(rf'^: "\$\{{{name}:=[^}}]*\}}".*$', re.M)
-    if pattern.search(text):
-        text = pattern.sub(line, text)
-    else:
-        text = text.rstrip("\n") + "\n" + line + "\n"
+    default_style = re.compile(rf'^: "\$\{{{name}:=[^}}]*\}}".*$')
+    export_style = re.compile(rf'^\s*(?:export\s+)?{name}=(?:"[^"]*"|\'[^\']*\'|[^\s#]*)(?P<rest>\s*#.*)?\s*$')
+    # An apostrophe is not safe inside ': "${NAME:=...}"' (bash reads it as an open quote), so use a plain export.
+    fresh = f'export {name}="{value}"' if "'" in value else f': "${{{name}:={value}}}"; export {name}'
+    out: list[str] = []
+    done = False
+    for line in text.split("\n"):
+        m = export_style.match(line)
+        if default_style.match(line) or m:
+            if done:
+                continue
+            done = True
+            out.append(f'export {name}="{value}"{m.group("rest") or ""}' if m else fresh)
+        else:
+            out.append(line)
+    text = "\n".join(out)
+    if not done:
+        text = text.rstrip("\n") + "\n" + fresh + "\n"
     s.config.write_text(text, encoding="utf-8")
+
+
+MAX_WAKE_WORDS = 10
+_WAKE_WORD = re.compile(r"^[^\W\d_]+(?:['-][^\W\d_]+)*$")
+_WAKE_LIST = re.compile(r"^[^\W\d_'-](?:[^\W\d_'-]|['-]|,)*$")
+
+
+def parse_wake_words(raw: str) -> list[str]:
+    """Validate a comma list: 1-10 words of 2-24 letters (internal ' or -), lowercased, unique, order kept."""
+    words: list[str] = []
+    for part in raw.replace("\u2019", "'").split(","):
+        w = part.strip().lower()
+        if not w:
+            continue
+        if not 2 <= len(w) <= 24 or not _WAKE_WORD.match(w):
+            raise SttError("usage", f"invalid wake word {part.strip()!r}: use 2-24 letters (an internal apostrophe or hyphen is fine)", EXIT_USAGE)
+        if w not in words:
+            words.append(w)
+    if not words:
+        raise SttError("usage", "give at least one wake word, e.g. claude,claud", EXIT_USAGE)
+    if len(words) > MAX_WAKE_WORDS:
+        raise SttError("usage", f"at most {MAX_WAKE_WORDS} wake words (got {len(words)})", EXIT_USAGE)
+    return words
 
 
 # ------------------------------------------------------------------- models --
@@ -917,6 +954,7 @@ def status(s: Settings) -> dict:
         "aec": s.aec,
         "wake": s.wake_mode,
         "wake_words": s.wake_words,
+        "wake_hint": _handsfree().wake_prompt(s.wake_words) if s.wake_words else "",
         "barge_in": s.barge_in,
         "controls": ({"hush": s.control_hush, "mute": s.control_mute, "unmute": s.control_unmute,
                       "volume_down": s.control_volume_down, "volume_up": s.control_volume_up} if s.controls else None),
@@ -1107,6 +1145,62 @@ def choice(s: Settings, name: str, allowed: tuple[str, ...], value: str | None, 
     return 0
 
 
+def wake_info(s: Settings) -> dict:
+    hint = _handsfree().wake_prompt(s.wake_words) if s.wake_words else ""
+    return {"wake_words": s.wake_words, "primary": s.wake_words[0] if s.wake_words else None, "hint": hint,
+            "hint_used": s.wake_mode == "wake" and bool(hint), "mode": s.wake_mode}
+
+
+def cmd_wake_words(s: Settings, args) -> int:
+    result: dict = {}
+    if args.value is not None:
+        words = parse_wake_words(args.value)
+        value = ",".join(words)
+        config_set(s, "LLSTT_WAKE_WORDS", value, _WAKE_LIST)
+        s.wake_words = words
+        os.environ["LLSTT_WAKE_WORDS"] = value  # a restarted session inherits it over the old exported value
+        hf = _handsfree()
+        if hf.running_pid(s):
+            # A hands-free session reads its settings once, when it starts: restart it.
+            hf.turn_off(s)
+            st = hf.turn_on(s)
+            result["handsfree"] = "restarted" if st.get("on") else "restart_failed"
+        else:
+            result["handsfree"] = "not_running"
+    info = {**wake_info(s), **result}
+    if args.json:
+        print(json.dumps(info))
+        return 0
+    marked = [f"{w} (primary)" if i == 0 else w for i, w in enumerate(info["wake_words"])]
+    print("wake words: " + ", ".join(marked))
+    print(f"hint: {info['hint']}" + ("" if info["hint_used"] else f" (not used while the gate is {s.wake_mode!r})"))
+    print(f"mode: {info['mode']}")
+    note = {"restarted": "Hands-free was running: restarted so it uses the new wake words.",
+            "restart_failed": f"Hands-free was running but did not restart; see {s.log_path}.",
+            "not_running": "Hands-free is not running; the next one started uses the new wake words."}.get(info.get("handsfree", ""))
+    if note:
+        print(note)
+    return 1 if info.get("handsfree") == "restart_failed" else 0
+
+
+def cmd_wake_test(s: Settings, args) -> int:
+    accepted, out = _handsfree().wake_gate(args.text, s.wake_words, s.wake_mode)
+    if accepted and out:
+        verdict, reason = "accepted", "delivered"
+    elif accepted:
+        verdict, reason = "accepted", "wake word alone: opens a follow-up window, delivers nothing"
+    else:
+        verdict, reason = "ignored", "empty" if not args.text.strip() else "no wake word"
+    info = {"accepted": accepted, "delivered": out, "reason": reason, "mode": s.wake_mode, "wake_words": s.wake_words}
+    if args.json:
+        print(json.dumps(info))
+    elif accepted and out:
+        print(f"accepted: delivers {out!r} (gate {s.wake_mode})")
+    else:
+        print(f"{verdict}: {reason} (gate {s.wake_mode})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ll-stt", description="Local speech to text with whisper.cpp; audio never leaves this machine.")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
@@ -1157,6 +1251,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("wake", help="hands-free input gate: wake (needs the wake word) or always")
     p.add_argument("value", nargs="?")
+    p.add_argument("--json", action="store_true", dest="json_sub")
+
+    p = sub.add_parser("wake-words", help="show or set the wake words (comma list; the first is primary)")
+    p.add_argument("value", nargs="?")
+    p.add_argument("--json", action="store_true", dest="json_sub")
+
+    p = sub.add_parser("wake-test", help="show how a sentence passes the wake-word gate (no audio)")
+    p.add_argument("text")
     p.add_argument("--json", action="store_true", dest="json_sub")
 
     sub.add_parser("build-helper", help="compile the Swift capture helper (echo cancellation)")
@@ -1224,6 +1326,10 @@ def main(argv: list[str] | None = None) -> int:
             return choice(s, "barge", ("pause", "duck", "stop", "off"), args.value, s.barge_in, args.json)
         if args.command == "wake":
             return choice(s, "wake", ("wake", "always"), args.value, s.wake_mode, args.json)
+        if args.command == "wake-words":
+            return cmd_wake_words(s, args)
+        if args.command == "wake-test":
+            return cmd_wake_test(s, args)
         if args.command == "build-helper":
             print(f"Built {build_helper(s)}")
             return 0

@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Wake words in the Voice Input pane (feat/wake-words-pane)
+
+#### Added
+
+- `ll-stt wake-words [<comma list>] [--json]` shows or sets the wake words
+  (1-10 words, 2-24 letters, lowercased, de-duplicated, first is primary),
+  prints the transcriber hint sentence, updates the existing config line in
+  place (including a plain `export LLSTT_WAKE_WORDS="..."  # comment`), and
+  restarts a running hands-free session so it picks the change up.
+- `ll-stt wake-test "<text>" [--json]` shows whether a sentence passes the
+  wake-word gate and what is delivered, without any audio.
+- The Voice Input pane has a wake words row (primary marked, hint, gate), an
+  editable field, `w` Save and `t` Test. `status --json` gains `wake_hint`.
+
 ### Barge-in pause and resume (feat/handsfree-pause-resume)
 
 #### Changed

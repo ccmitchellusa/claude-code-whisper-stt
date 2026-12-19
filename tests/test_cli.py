@@ -5,7 +5,11 @@ The simulated microphone is ffmpeg reading a file in real time (LLSTT_FFMPEG_INP
 real input device, without one.
 """
 import json
+import os
 import subprocess
+from pathlib import Path
+
+import pytest
 
 from conftest import FIXTURE, cli, needs_ffmpeg, needs_whisper
 
@@ -147,3 +151,74 @@ def test_non_loopback_host_is_refused(env):
     r = cli({**env, "LLSTT_HOST": "0.0.0.0"}, "serve", "start")
     assert r.returncode == 1
     assert "loopback" in r.stderr
+
+
+# ---------------------------------------------------------------- wake words --
+
+OWNER_LINE = 'export LLSTT_WAKE_WORDS="nybble,nibble,claude,claud"  # my words'
+
+
+def test_wake_words_show_and_set(env):
+    r = cli(env, "wake-words", "--json")
+    assert json.loads(r.stdout)["wake_words"] == ["claude", "claud"]
+    r = cli(env, "wake-words", "Nybble, Nibble,nibble, O'Neil-x")
+    assert r.returncode == 0
+    assert "wake words: nybble (primary), nibble, o'neil-x" in r.stdout
+    assert "hint: The assistant's name is Nybble." in r.stdout
+    assert "Hands-free is not running" in r.stdout
+    info = json.loads(cli(env, "wake-words", "--json").stdout)
+    assert (info["wake_words"], info["primary"], info["mode"]) == (["nybble", "nibble", "o'neil-x"], "nybble", "wake")
+    assert info["hint"] == "The assistant's name is Nybble."
+
+
+@pytest.mark.parametrize("bad", ["", " , ", "a", "x" * 25, "ab;rm", "two words", "ab1", "'ab", "ab-", ",".join(f"wo{c}d" for c in "abcdefghijk")])
+def test_wake_words_validation(env, bad):
+    r = cli(env, "wake-words", bad)
+    assert r.returncode == 2, r.stdout
+    assert not Path(env["LLSTT_CONFIG"]).exists()
+
+
+def test_wake_words_updates_the_line_in_place(env):
+    cfg = Path(env["LLSTT_CONFIG"])
+    cfg.write_text(f'# top\n{OWNER_LINE}\n: "${{LLSTT_WAKE:=wake}}"; export LLSTT_WAKE\n')
+    assert cli(env, "wake-words", "nybble,claude").returncode == 0
+    assert cfg.read_text() == '# top\nexport LLSTT_WAKE_WORDS="nybble,claude"  # my words\n: "${LLSTT_WAKE:=wake}"; export LLSTT_WAKE\n'
+    assert cli(env, "wake-words", "robo").returncode == 0
+    assert cfg.read_text().count("LLSTT_WAKE_WORDS") == 1
+    assert json.loads(cli(env, "wake-words", "--json").stdout)["wake_words"] == ["robo"]
+
+
+def test_wake_words_default_style_and_no_duplicates(env):
+    cfg = Path(env["LLSTT_CONFIG"])
+    assert cli(env, "wake-words", "robo,bot").returncode == 0
+    assert cli(env, "wake-words", "bot,robo").returncode == 0
+    text = cfg.read_text()
+    assert text.count("LLSTT_WAKE_WORDS") == 2  # one line: ':= ' and 'export'
+    assert text.count('LLSTT_WAKE_WORDS:=bot,robo') == 1
+
+
+def test_wake_test_gate(env):
+    cli(env, "wake-words", "nybble,claude")
+    r = json.loads(cli(env, "wake-test", "Nybble, this is a test.", "--json").stdout)
+    assert (r["accepted"], r["delivered"]) == (True, "This is a test.")
+    r = json.loads(cli(env, "wake-test", "this is a test.", "--json").stdout)
+    assert (r["accepted"], r["delivered"], r["reason"]) == (False, "", "no wake word")
+    assert cli(env, "wake-test", "Nybble.").stdout.startswith("accepted: wake word alone")
+    assert cli(env, "wake-test", "hello there").stdout.startswith("ignored: no wake word")
+    cli(env, "wake", "always")
+    assert json.loads(cli(env, "wake-test", "hello there", "--json").stdout)["accepted"] is True
+
+
+def test_wake_words_restarts_a_running_session(env, monkeypatch, capsys):
+    import ll_stt
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("LLSTT_WAKE_WORDS", "claude,claud")  # the command sets it; monkeypatch restores it
+    hf = ll_stt._handsfree()
+    calls = []
+    monkeypatch.setattr(hf, "running_pid", lambda s: 4242)
+    monkeypatch.setattr(hf, "turn_off", lambda s: calls.append("off") or True)
+    monkeypatch.setattr(hf, "turn_on", lambda s: calls.append(("on", os.environ["LLSTT_WAKE_WORDS"])) or {"on": True})
+    assert ll_stt.main(["wake-words", "robo,bot"]) == 0
+    assert calls == ["off", ("on", "robo,bot")]
+    assert "restarted so it uses the new wake words" in capsys.readouterr().out

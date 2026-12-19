@@ -20,6 +20,9 @@ const phase = atom({ plugin: 'whisper-voice-input', key: 'phase' } as const, '',
 const note = atom({ plugin: 'whisper-voice-input', key: 'note' } as const, '', { shape: 'note-1' })
 const last = atom({ plugin: 'whisper-voice-input', key: 'last' } as const, '', { shape: 'last-1' })
 const hands = atom({ plugin: 'whisper-voice-input', key: 'hands' } as const, null, { shape: 'hands-1' })
+// The wake-words field (undefined until edited, then the person's text) and the last gate test's one-line result.
+const inputs = atom({ plugin: 'whisper-voice-input', key: 'inputs' } as const, {}, { shape: 'inputs-1' })
+const wakeTested = atom({ plugin: 'whisper-voice-input', key: 'wakeTested' } as const, '', { shape: 'wake-tested-1' })
 
 type Options = { projectDir?: string }
 let opts: Options = {}
@@ -160,6 +163,57 @@ async function act($: any, label: string, args: string[], timeoutMs = 15000) {
   }
 }
 
+// Save the wake words through the CLI (it validates, rewrites the config line in place, and restarts a running
+// hands-free session). The note says what happened to the session.
+async function saveWakeWords($: any, text: string) {
+  if (text.trim() === '') {
+    await update($, error, () => 'Type at least one wake word, comma separated (the first is primary).')
+    return
+  }
+  await update($, phase, () => 'saving wake words…')
+  await update($, error, () => '')
+  try {
+    const r = await run($, ['wake-words', text.trim(), '--json'], 60000)
+    const out = parse<{ wake_words?: string[]; handsfree?: string; error?: { message: string } }>(r.stdout)
+    if (!out || out.error || r.exitCode !== 0) {
+      await update($, error, () => out?.error?.message ?? firstLine(r, 'saving the wake words failed'))
+    } else {
+      const hf: Record<string, string> = {
+        restarted: 'hands-free restarted to use them',
+        restart_failed: 'hands-free did not restart: turn it on again',
+        not_running: 'the next hands-free session uses them',
+      }
+      await update($, inputs, cur => ({ ...cur, 'wake:words': undefined }))
+      await update($, wakeTested, () => '')
+      await update($, note, () => `Wake words saved: ${(out.wake_words ?? []).join(', ')} (${hf[out.handsfree ?? ''] ?? 'saved'}).`)
+    }
+  } catch (err) {
+    await update($, error, () => String(err).slice(0, 200))
+  } finally {
+    await update($, phase, () => '')
+    await refresh($)
+  }
+}
+
+// Offline gate check: no audio, no transcription. Shows whether a sample sentence passes and what is delivered.
+async function testWakeWords($: any, sample: string) {
+  try {
+    const r = await run($, ['wake-test', sample, '--json'])
+    const out = parse<{ accepted?: boolean; delivered?: string; reason?: string; mode?: string; error?: { message: string } }>(r.stdout)
+    if (!out || out.error) {
+      await update($, error, () => out?.error?.message ?? firstLine(r, 'wake test failed'))
+      return
+    }
+    await update($, error, () => '')
+    const verdict = out.accepted
+      ? (out.delivered ? `accepted, delivers "${out.delivered}"` : `accepted (${out.reason})`)
+      : `ignored (${out.reason})`
+    await update($, wakeTested, () => `"${sample}" → ${verdict} · gate ${out.mode}`)
+  } catch (err) {
+    await update($, error, () => String(err).slice(0, 200))
+  }
+}
+
 async function micTest($: any) {
   await update($, phase, () => 'mic test: speak for three seconds…')
   await update($, error, () => '')
@@ -276,13 +330,15 @@ async function toggle($: any, until?: string) {
 
 // The Voice Input pane's contents (this plugin owns its pane; Piper's speech output has its own Voice pane).
 async function voiceSection($: any, e: any) {
-  const { Box, Text, Button } = $.ui.resolve(e)
+  const { Box, Text, Button, Input } = $.ui.resolve(e)
   const s = await read($, status)
   const err = await read($, error)
   const busy = await read($, phase)
   const msg = await read($, note)
   const heard = await read($, last)
   const hs = await read($, hands)
+  const vals = (await read($, inputs)) as Record<string, string | undefined>
+  const tested = await read($, wakeTested)
 
   if (!s) {
     return (
@@ -305,6 +361,9 @@ async function voiceSection($: any, e: any) {
     !s.model_installed && `model ${s.model} not installed`,
   ].filter(Boolean) as string[]
 
+  const words = s.wake_words ?? []
+  const primary = words[0] ?? 'claude'
+  const wakeText = vals['wake:words'] ?? words.join(', ')
   const hfOn = Boolean(hs?.on)
   const until = hs?.ends_at ? new Date(hs.ends_at * 1000).toTimeString().slice(0, 5) : ''
   const indicator = !hfOn
@@ -358,6 +417,25 @@ async function voiceSection($: any, e: any) {
         {choice('wake:wake', `wake word (${(s.wake_words ?? ['claude']).join(', ')})`, s.wake !== 'always', ['wake', 'wake'])}
         {choice('wake:always', 'every utterance', s.wake === 'always', ['wake', 'always'])}
         <Text dimColor>· echo cancellation {s.capture_helper ? (s.aec === 'off' ? 'off' : 'available') : 'not built (ll-stt build-helper)'}</Text>
+      </Box>
+      <Box flexDirection="column">
+        <Text>
+          <Text dimColor>wake words</Text> {words.length === 0 ? '(none: every utterance passes)' : words.map((w, i) => (i === 0 ? `${w} (primary)` : w)).join(' · ')}
+        </Text>
+        <Text dimColor>
+          hint to the transcriber: {s.wake_hint || '(none)'}{s.wake === 'always' ? ' · not used while the gate is "every utterance"' : ''} · gate {s.wake === 'always' ? 'every utterance' : 'wake word'}
+        </Text>
+        <Box flexDirection="row" gap={1}>
+          <Input key="wake:words" label="wake words " placeholder="nybble, nibble, claude" value={wakeText}
+            onInput={(v: string) => { void update($, inputs, cur => ({ ...cur, 'wake:words': v })) }}
+            submitLabel="save" onSubmit={(v: string) => { void saveWakeWords($, v) }} />
+        </Box>
+        <Box flexDirection="row" gap={2}>
+          <Button plain key="wake:save" hotkey="w" onPress={() => { void saveWakeWords($, wakeText) }}><Text bold>Save wake words</Text></Button>
+          <Button plain key="wake:test" hotkey="t" onPress={() => { void testWakeWords($, `${primary.replace(/^./, c => c.toUpperCase())}, this is a test.`) }}><Text bold>Test</Text></Button>
+          <Text dimColor>comma list, 1-10 words, first is primary · saving restarts a running hands-free session</Text>
+        </Box>
+        {tested !== '' && <Text>{tested}</Text>}
       </Box>
       <Box flexDirection="row" gap={1}>
         <Text dimColor>barge-in</Text>

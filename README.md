@@ -170,8 +170,12 @@ set it, the pane shows a single red line saying so.
 
 In the pane, `f` turns hands-free on or off, `l` starts listening, `h` starts
 push to talk, `x` stops and transcribes, `c` cancels and `k` runs the mic
-test. None of these keys clash with the Piper Voice pane's own. The pane
-shows the hands-free indicator, model, mode, wake word, barge-in mode
+test. `w` saves the wake words and `t` tests them. None of these keys clash with
+the Piper Voice pane's own. The wake words row lists the words (the primary
+marked), the transcriber hint and the gate, with a text field (comma list;
+Enter or `w` saves) and a Test button that checks a sample such as "Nybble,
+this is a test." against the gate without any audio. The pane
+shows the hands-free indicator, model, mode, wake words, barge-in mode
 (`ll-stt barge pause|duck|stop|off`), the control words, the mic test and
 the server.
 
@@ -216,8 +220,24 @@ transcribed locally and then gated:
   the wake word itself is removed and the rest is delivered. "Claude." on its
   own opens a 10 s window in which the next utterance needs no wake word.
   Configure the words with `LLSTT_WAKE_WORDS` (default `claude,claud`). The
-  transcriber is primed with the wake word so Whisper spells it consistently.
+  transcriber is primed with the first word ("The assistant's name is
+  Claude.") so Whisper spells it consistently.
 - **Always** (`ll-stt wake always`): every utterance becomes a prompt.
+
+Show or change the wake words from the CLI or the Voice Input pane:
+
+```
+ll-stt wake-words                       # show them, the transcriber hint and the gate
+ll-stt wake-words "nybble, nibble"      # set: 1-10 words, 2-24 letters each (an internal ' or -
+                                        # is fine), lowercased, de-duplicated; the first is primary
+ll-stt wake-test "Nybble, run it."      # no audio: accepted or ignored, and the text delivered
+```
+
+Setting the words rewrites the `LLSTT_WAKE_WORDS` line in the config in place
+(whichever form it has, keeping its comment). A running hands-free session
+reads its settings once when it starts, so `wake-words` restarts it to apply
+the change and says so; otherwise the next session uses them. Add `--json` for
+machine-readable output.
 
 In Claude Code, an accepted utterance goes into the prompt box as a draft, or
 is submitted in `send` mode, exactly as with `/listen`.
